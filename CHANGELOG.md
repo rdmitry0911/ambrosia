@@ -5,6 +5,16 @@ Every release of Ambrosia, newest first. The format follows
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each
 release's image is published with the release.
 
+## Unreleased
+
+- A kext whose executable is a universal binary, as Xcode builds a kext for
+  Intel and Apple silicon Macs, is placed from its arm64e slice, where the
+  boot stopped with `the executable is not a 64-bit little-endian Mach-O`
+  and `ambrosia-bundle` asked for `lipo -thin arm64e`. One without an
+  arm64e slice stops the boot with
+  `the executable is a universal binary with no arm64e slice`
+  ([docs/configuration.md](docs/configuration.md#kernel--add)).
+
 ## 0.1.6 - Kexts that start before user space
 
 - `Early` in an entry of `Kernel` > `Add` has the kernel register that kext
