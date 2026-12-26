@@ -85,7 +85,7 @@ as two kexts of the same name, are refused too.
 - The file `Graphics` > `Driver` names is in the archive, and passes the
   checks `ambrosia::elf` makes before it loads a module.
 - No two enabled entries of `Kernel` > `Add` name kexts with one
-  `CFBundleIdentifier`, and no entry has an `Early` key.
+  `CFBundleIdentifier`.
 - Every kext directly under `Kexts/` is named by an entry of `Kernel` >
   `Add`, enabled or not: by its own path, or by the path of a kext inside
   it.

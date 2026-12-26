@@ -121,6 +121,8 @@ pub enum Error {
     /// The Auxiliary KC's prelink info, as [`crate::auxkc`] sized it, has no
     /// room for the placed kexts' entries.
     NoPrelinkRoom,
+    /// The Boot KC's prelink info has no room for the early kexts' entries.
+    NoEarlyRoom,
     /// A patch names an entry the kernel collection doesn't have.
     NoEntry(String),
     /// A segment the PAC nop pass or a patch reads is not all within the
@@ -179,6 +181,9 @@ impl fmt::Display for Error {
                 f,
                 "RAM the boot may write doesn't hold {what} where the layout puts it"
             ),
+            Error::NoEarlyRoom => {
+                f.write_str("the Boot KC's prelink info has no room for the early kexts' entries")
+            }
             Error::NoPrelinkRoom => {
                 f.write_str("the Auxiliary KC's prelink info has no room for the kexts' entries")
             }
@@ -914,6 +919,7 @@ pub fn prepare(
             id: k.id.as_str(),
             info: k.info,
             exe: k.executable,
+            early: k.early,
         })
         .collect();
     let aux_reserve = if aux_kexts.is_empty() {
@@ -1075,7 +1081,8 @@ pub fn prepare(
         // for the handover, as the build placed them: the kernel loads the
         // AuxKC at aux_va, so a kext's runtime header is aux_va plus its
         // base-zero sub-header address.
-        let built = crate::auxkc::build(&aux_kexts, aux_va, lo, &boot_uuid, &symbols, log)?;
+        let built = crate::auxkc::build(&aux_kexts, aux_va, lo, slide, &boot_uuid, &symbols, log)?;
+        register_early(kc, lo, &h, &built.early, log)?;
         aux_exports = built.exports;
         log(format_args!(
             "AuxKC placed at phys {aux_at:#x}, virt {aux_va:#x}, {:#x} bytes, {} kext(s)",
@@ -1444,6 +1451,68 @@ pub(crate) fn prelink_dict(
     ))
 }
 
+/// Names the early kexts in the Boot KC's prelink info, so that the kernel
+/// registers them with its own kexts, before it starts a driver, from where
+/// it maps the Auxiliary KC.
+fn register_early(
+    kc: &mut [u8],
+    lo: u64,
+    h: &Header,
+    dicts: &[String],
+    log: &mut dyn FnMut(fmt::Arguments<'_>),
+) -> Result<(), Error> {
+    if dicts.is_empty() {
+        return Ok(());
+    }
+    let s = h
+        .segments
+        .iter()
+        .find(|s| s.name == "__PRELINK_INFO")
+        .ok_or(Error::NoPrelinkArray)?;
+    let seg = segment_bytes(kc, lo, s, None)?;
+    let len = seg.len() as u64;
+    drop_copyrights(seg, dicts.iter().map(|d| d.len()).sum());
+    insert_prelink(seg, (0, len), dicts).map_err(|e| match e {
+        Error::NoPrelinkRoom => Error::NoEarlyRoom,
+        e => e,
+    })?;
+    log(format_args!(
+        "Boot KC: {} kext(s) registered with the kernel's own",
+        dicts.len()
+    ));
+    Ok(())
+}
+
+/// Makes room for `add` more bytes in the prelink info, where its slack is
+/// less: takes out as many `NSHumanReadableCopyright` strings as that needs,
+/// which nothing in the kernel reads.
+fn drop_copyrights(seg: &mut [u8], add: usize) {
+    const KEY: &[u8] = b"<key>NSHumanReadableCopyright</key>";
+    const END: &[u8] = b"</string>";
+    let used = seg.iter().position(|&b| b == 0).unwrap_or(seg.len());
+    let need = (used + add + 1).saturating_sub(seg.len());
+    let (mut read, mut write) = (0, 0);
+    while read < used {
+        let rest = &seg[read..used];
+        // The key, blanks, and a string of its own: one with attributes
+        // could be what another string refers to, and stays.
+        if read - write < need
+            && rest.starts_with(KEY)
+            && rest[KEY.len()..]
+                .trim_ascii_start()
+                .starts_with(b"<string>")
+            && let Some(end) = find(rest, END)
+        {
+            read += end + END.len();
+            continue;
+        }
+        seg[write] = seg[read];
+        read += 1;
+        write += 1;
+    }
+    seg[write..used].fill(0);
+}
+
 /// Inserts the placed kexts' dicts at the front of `_PrelinkInfoDictionary`,
 /// in the prelink info's slack. The info is XML text ended by a NUL.
 pub(crate) fn insert_prelink(
@@ -1696,6 +1765,36 @@ mod tests {
         );
     }
 
+    /// Room for the early kexts comes from copyright strings, as many as it
+    /// takes and no more, and the text stays whole and ended by its NUL.
+    #[test]
+    fn copyrights_make_room() {
+        let one = "<key>NSHumanReadableCopyright</key>\n\t<string>Copyright A</string>";
+        let shared = "<key>NSHumanReadableCopyright</key><string ID=\"3\">B</string>";
+        let text = alloc::format!(
+            "<dict><key>_PrelinkInfoDictionary</key><array><dict>{shared}{one}<key>K</key>\
+             <string>v</string></dict><dict>{one}</dict></array></dict>"
+        );
+        let kept = |n: usize| text.replacen(one, "", n);
+        for (slack, add, gone) in [
+            (9, 8, 0),
+            (9, 9, 1),
+            (1, one.len(), 1),
+            (1, one.len() + 1, 2),
+        ] {
+            let mut seg = text.clone().into_bytes();
+            seg.resize(text.len() + slack, 0);
+            drop_copyrights(&mut seg, add);
+            let used = seg.iter().position(|&b| b == 0).unwrap();
+            assert_eq!(
+                core::str::from_utf8(&seg[..used]).unwrap(),
+                kept(gone),
+                "{slack} {add}"
+            );
+            assert!(seg[used..].iter().all(|&b| b == 0) && seg.len() - used > add);
+        }
+    }
+
     #[test]
     fn insert_prelink_keeps_the_nul() {
         let plist = b"<key>_PrelinkInfoDictionary</key><array></array>";
@@ -1781,6 +1880,10 @@ mod tests {
         assert_eq!(
             Error::NoPrelinkRoom.to_string(),
             "the Auxiliary KC's prelink info has no room for the kexts' entries"
+        );
+        assert_eq!(
+            Error::NoEarlyRoom.to_string(),
+            "the Boot KC's prelink info has no room for the early kexts' entries"
         );
     }
 

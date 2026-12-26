@@ -5,6 +5,15 @@ Every release of Ambrosia, newest first. The format follows
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each
 release's image is published with the release.
 
+## Unreleased
+
+- `Early` in an entry of `Kernel` > `Add` has the kernel register that kext
+  with its own, before user space, instead of once macOS's `kernelmanagerd`
+  has checked the kexts on the disk. Under emulation that took over a
+  minute, longer than WindowServer waits for a display. The entry's kext
+  stays in the Auxiliary KC, and SIP stays on. An `Early` key stopped the
+  boot before ([docs/configuration.md](docs/configuration.md#kernel--add)).
+
 ## 0.1.5 - The boot logo and SIP flags
 
 - A guest with a display boots with the Apple logo on the screen, as a Mac

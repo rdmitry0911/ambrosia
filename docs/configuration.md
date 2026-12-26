@@ -181,6 +181,9 @@ An array of kexts to add, each a dictionary:
   `CFBundleIdentifier` and a `CFBundleExecutable`, and
   `Contents/MacOS/<name>`, the executable that names.
 - `Enabled`, a boolean, default true. An entry set to false is skipped.
+- `Early`, a boolean, default false. The kernel registers an entry set to
+  true with its own kexts, before user space, instead of with the
+  Auxiliary KC's, once user space asks.
 
 Each enabled entry's kext must have a `CFBundleIdentifier` of its own,
 since the kernel holds one kext by a name: two with one identifier stop
@@ -199,12 +202,23 @@ mode force-enabled, as the `vmapple` machine reports it. A placed kext's
 matches, links and starts it as it would any Auxiliary-KC kext. A kext
 with no executable is read but not placed.
 
-Ambrosia places no kext in the Boot KC. An entry with an `Early` key,
-whatever its value and whether or not it is enabled, stops the boot with
-`bad configuration: config.plist: Kernel.Add[<i>] has an Early key, but Ambrosia places every kext in the Auxiliary KC and has no Early`,
-so that a kext meant to start before user space doesn't start later with
-nothing said. Code of a kext that must run before then can take the calls
-of a kernel function ([`Kernel` > `Redirect`](#kernel--redirect)).
+The kernel registers an Auxiliary KC's kexts only when macOS's
+`kernelmanagerd` asks it to, after its checks of the kexts on the disk.
+Under emulation those can take a minute, and what looks for a kext's driver
+before then doesn't find it. `Early` is for such a kext, a display's
+driver among them. Its code is in the Auxiliary KC like any other's, but
+Ambrosia names it in the Boot KC's list of kexts, so the kernel registers
+it, and matches its `IOKitPersonalities`, as it does its own kexts'. Its
+start routine and drivers then run before user space, the BSD part of the
+kernel or the root volume is there, so it must not count on them. A kext
+that an early kext's `OSBundleLibraries` names must be early too. Code
+that must run sooner still can take the calls of a kernel function
+([`Kernel` > `Redirect`](#kernel--redirect)).
+
+The list has room for about 9 KB of the early kexts' Info.plists on macOS
+14, and for more on later releases. Where that isn't enough, Ambrosia takes
+out the `NSHumanReadableCopyright` strings of as many of the kernel's kexts
+as it needs, about 17 KB in all, which the kernel doesn't read.
 
 A kext's executable must be an arm64e `MH_KEXT_BUNDLE` with chained fixups
 (linked with `-fixup_chains`), a `_kmod_info` symbol, and no
@@ -499,8 +513,6 @@ the same problems on the host, with the firmware's own parsers.
 - `bad configuration: config.plist: Kernel.Add names two kexts whose CFBundleIdentifier is <id>`:
   two enabled entries of `Kernel` > `Add` name kexts with one identifier.
 - `bad configuration: <path>/Contents/Info.plist: CFBundleIdentifier holds a NUL character, which would end the kext's name in the Auxiliary KC`.
-- `bad configuration: config.plist: Kernel.Add[<i>] has an Early key, but Ambrosia places every kext in the Auxiliary KC and has no Early`:
-  an entry of `Kernel` > `Add` has an `Early` key.
 - `bad configuration: config.plist: Kernel.Add names <path>, but the bundle has no <path>/Contents/Info.plist`:
   the kext's `BundlePath` is not a kext in the bundle.
 - `bad configuration: the bundle has no <path>, which a kext's CFBundleExecutable names`:

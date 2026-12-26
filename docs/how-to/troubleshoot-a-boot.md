@@ -215,6 +215,11 @@ read but couldn't be laid out:
   the room Ambrosia reserved in the Auxiliary KC for the kexts' prelink
   entries, from their Info.plists' sizes, is too small for them. The
   reserve is meant to always fit, so this line points at Ambrosia.
+- `the Boot KC's prelink info has no room for the early kexts' entries`:
+  the Info.plists of the kexts marked `Early` are larger than what the
+  kernel collection's list of kexts can take
+  ([`Kernel` > `Add`](../configuration.md#kernel--add)). Shorten them, or
+  mark fewer kexts.
 - `no bank of the NVRAM region is valid: ...`: no bank of the aux disk's
   NVRAM region has an `nvram` header and a matching checksum. The line
   says which check each bank fails. `the NVRAM region's <n> bytes make <m>

@@ -563,12 +563,14 @@ fn installed_boot_with_kexts_writes_the_same_bytes() {
                 id: "org.example.synthetic.one".into(),
                 info: &info_one,
                 executable: &one,
+                early: false,
             },
             Kext {
                 path: "Kexts/Two.kext".into(),
                 id: "org.example.synthetic.two".into(),
                 info: &info_two,
                 executable: &two,
+                early: false,
             },
         ],
         ..Config::default()
@@ -608,6 +610,124 @@ fn installed_boot_with_kexts_writes_the_same_bytes() {
              memSize 0x1ffb38000 slide 0x190fc000",
         ]
     );
+}
+
+/// The synthetic collection with a prelink info after its last segment, one
+/// page that `info`'s text begins.
+fn collection_with_prelink_info(info: &str) -> Vec<u8> {
+    let mut d = kernel_collection();
+    let (off, u32_at) = (d.len() as u64, |d: &[u8], at: usize| {
+        u32::from_le_bytes(d[at..at + 4].try_into().unwrap())
+    });
+    let (ncmds, size) = (u32_at(&d, 16), u32_at(&d, 20));
+    let at = 32 + size as usize;
+    let mut lc = vec![0u8; 72];
+    lc[..4].copy_from_slice(&0x19u32.to_le_bytes());
+    lc[4..8].copy_from_slice(&72u32.to_le_bytes());
+    lc[8..22].copy_from_slice(b"__PRELINK_INFO");
+    for (o, v) in [(24, LO + off), (32, 0x4000), (40, off), (48, 0x4000)] {
+        lc[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    d[at..at + 72].copy_from_slice(&lc);
+    d[16..20].copy_from_slice(&(ncmds + 1).to_le_bytes());
+    d[20..24].copy_from_slice(&(size + 72).to_le_bytes());
+    d.resize(off as usize + 0x4000, 0);
+    d[off as usize..off as usize + info.len()].copy_from_slice(info.as_bytes());
+    d
+}
+
+/// An early kext is named by the Boot KC's prelink info, at its run-time
+/// address less the slide the kernel adds to what it reads there, and not by
+/// the Auxiliary KC's; one that is not early is named by that alone.
+#[test]
+fn early_kext_is_registered_with_the_kernels_own() {
+    let (one, two) = ("org.example.synthetic.one", "org.example.synthetic.two");
+    let mut o = Objects::new();
+    let own = "<dict><key>_PrelinkInfoDictionary</key><array><dict/></array></dict>";
+    o.kernel = im4p(b"krnl", &collection_with_prelink_info(own));
+    let (m, exe) = (machine(), crate::kext::tests::kext());
+    let infos = [info(one), info(two)];
+    let kext = |id: &str, info, early| Kext {
+        path: alloc::format!("Kexts/{id}.kext"),
+        id: id.into(),
+        info,
+        executable: &exe,
+        early,
+    };
+    let config = Config {
+        kexts: vec![kext(one, &infos[0], true), kext(two, &infos[1], false)],
+        ..Config::default()
+    };
+    let (mut ram, mut log) = (Ram::new(&m), Vec::new());
+    let h = boot::prepare(
+        &m,
+        &o.files(),
+        &config,
+        &mut ram,
+        LIMIT,
+        &[7; 48],
+        &mut |a| {
+            log.push(alloc::format!("{a}"));
+        },
+    )
+    .unwrap();
+    // An address the log gives after `key`.
+    let logged = |key: &str| {
+        let l = log.iter().find(|l| l.contains(key)).unwrap();
+        let v = &l[l.find(key).unwrap() + key.len()..];
+        u64::from_str_radix(v.split([',', ' ', ')']).next().unwrap(), 16).unwrap()
+    };
+    let (aux_pa, aux_va, slide) = (
+        logged("AuxKC placed at phys 0x"),
+        logged(", virt 0x"),
+        logged("slide 0x"),
+    );
+    let (at, len) = h.written[0];
+    let mem = ram.bytes(at, len as usize).unwrap();
+    // The dicts of the two prelink infos that name `id`, by where they are.
+    let named = |id: &str| -> Vec<(u64, String)> {
+        let name = alloc::format!("<string>{id}</string>").into_bytes();
+        mem.windows(name.len())
+            .enumerate()
+            .filter(|(_, w)| *w == name)
+            .map(|(i, _)| {
+                let rest = &mem[i..];
+                let end = rest.windows(8).position(|w| w == b"</array>").unwrap();
+                let text = core::str::from_utf8(&rest[..end]).unwrap().into();
+                (at + i as u64, text)
+            })
+            .collect()
+    };
+    let value = |dict: &str, key: &str| -> u64 {
+        let v = &dict[dict.find(key).unwrap() + key.len()..];
+        let v = v.strip_prefix("</key><integer>").unwrap();
+        v[..v.find('<').unwrap()].parse::<i64>().unwrap() as u64
+    };
+    let kc = logged("bytes at 0x");
+    let (first, second) = (named(one), named(two));
+    assert_eq!((first.len(), second.len()), (1, 1));
+    assert!(
+        first[0].0 > kc && second[0].0 < kc,
+        "{kc:#x}: {first:?} {second:?}"
+    );
+    // Both are laid out alike, a kext's 16 KiB apart.
+    let load = |d: &str| value(d, "_PrelinkExecutableLoadAddr");
+    let kmod = |d: &str| value(d, "_PrelinkKmodInfo");
+    assert_eq!(load(&second[0].1), 0x8000);
+    assert_eq!(load(&first[0].1).wrapping_add(slide), aux_va + 0x4000);
+    assert_eq!(
+        kmod(&first[0].1).wrapping_add(slide),
+        aux_va + kmod(&second[0].1) - 0x4000
+    );
+    // The kernel takes a kmod_info's address from the dict where it is 0,
+    // and slides it by its collection's slide where it is not.
+    let address = |kmod_info: u64| {
+        let i = (aux_pa - at + kmod_info + 0x9c) as usize;
+        u64::from_le_bytes(mem[i..i + 8].try_into().unwrap())
+    };
+    assert_eq!(address(kmod(&second[0].1)), 0x8000);
+    assert_eq!(address(kmod(&second[0].1) - 0x4000), 0);
+    assert!(log.contains(&"Boot KC: 1 kext(s) registered with the kernel's own".to_string()));
 }
 
 /// The restore boot's objects but NVRAM and the manifests, which it shares

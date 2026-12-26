@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 
 /// The offsets in the packed arm64e `kmod_info` of its `address` and `size`
 /// fields, which placing a kext writes, and the end of `size`.
-const KMOD_ADDRESS: u64 = 0x9c;
+pub(crate) const KMOD_ADDRESS: u64 = 0x9c;
 const KMOD_SIZE: u64 = 0xa4;
 /// The bytes of a kext's `kmod_info` that must lie in one of its placed
 /// segments: up to the end of its `size` field.

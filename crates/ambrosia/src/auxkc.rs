@@ -39,7 +39,9 @@ use crate::macho::{
     LC_DYLD_CHAINED_FIXUPS, LC_FILESET_ENTRY, LC_SEGMENT_64, LC_SYMTAB, LC_UUID, MH_FILESET,
     MH_MAGIC_64,
 };
-use crate::place::{KMOD_INFO_FIELDS, KMOD_INFO_OUTSIDE, Placement, Seg, place_off, place_one};
+use crate::place::{
+    KMOD_ADDRESS, KMOD_INFO_FIELDS, KMOD_INFO_OUTSIDE, Placement, Seg, place_off, place_one,
+};
 use crate::plist;
 use crate::tree::PlacedKext;
 use alloc::collections::BTreeMap;
@@ -86,6 +88,9 @@ pub struct KextInput<'a> {
     pub info: &'a [u8],
     /// The kext's `MH_KEXT_BUNDLE` executable.
     pub exe: &'a [u8],
+    /// Whether the Boot KC's prelink info names it, so the kernel registers
+    /// it with its own kexts, and the collection's own doesn't.
+    pub early: bool,
 }
 
 /// The canonical order of the collection's top-level segments, one of each
@@ -604,6 +609,7 @@ struct Placed<'a> {
     exe: &'a [u8],
     id: &'a str,
     p: Placement,
+    early: bool,
 }
 
 /// An Auxiliary KC [`build`] made: its bytes, where each kext landed in it,
@@ -618,6 +624,8 @@ pub struct Built<'a> {
     /// Each kext's defined-external symbols, at their addresses in the
     /// collection (offsets from its start).
     pub exports: BTreeMap<String, u64>,
+    /// The prelink dicts of the early kexts, for the Boot KC's prelink info.
+    pub early: Vec<String>,
 }
 
 /// Builds a minimal AuxKC holding the given kexts (one or more). Each kext's
@@ -637,6 +645,7 @@ pub fn build<'a>(
     kexts: &[KextInput<'a>],
     slide: u64,
     boot_lo: u64,
+    boot_slide: u64,
     boot_uuid: &[u8; 16],
     symbols: &BTreeMap<String, u64>,
     log: &mut dyn FnMut(fmt::Arguments<'_>),
@@ -662,6 +671,7 @@ pub fn build<'a>(
             info: ki.info,
             exe: ki.exe,
             id: ki.id,
+            early: ki.early,
             p,
         })
         .collect();
@@ -832,13 +842,34 @@ pub fn build<'a>(
     // added twice and wrap. `place_one` already wrote `kmod_info.address` as
     // the zero-based link address, which is what the loader wants, so leave it.
     // Build one prelink dict per kext with its zero-based load and kmod offsets.
-    let dicts: Vec<String> = placed
-        .iter()
-        .map(|pk| {
-            prelink_dict(pk.info, pk.p.load_addr, pk.p.code_size, pk.p.kmod_addr)
-                .map_err(|e| kext_error(pk.id, e))
-        })
-        .collect::<Result<_, _>>()?;
+    // An early kext's dict goes in the Boot KC's prelink info instead, whose
+    // addresses the kernel adds the Boot KC's slide to, so they are its
+    // run-time addresses less that slide. Its `kmod_info.address` is left 0,
+    // for the kernel to take from the dict.
+    let mut dicts: Vec<String> = Vec::new();
+    let mut early: Vec<String> = Vec::new();
+    for pk in &placed {
+        let base = if pk.early {
+            slide.wrapping_sub(boot_slide)
+        } else {
+            0
+        };
+        let dict = prelink_dict(
+            pk.info,
+            base.wrapping_add(pk.p.load_addr),
+            pk.p.code_size,
+            base.wrapping_add(pk.p.kmod_addr),
+        )
+        .map_err(|e| kext_error(pk.id, e))?;
+        if pk.early {
+            // kmod_info.address, at 0x9c in the packed arm64e kmod_info
+            let at = pk.p.kmod_addr as usize + KMOD_ADDRESS as usize;
+            put_u64(&mut new, at, 0);
+            early.push(dict);
+        } else {
+            dicts.push(dict);
+        }
+    }
     let bootkcid = base64(boot_uuid);
     let xml = prelink_base(boot_uuid, &aux_uuid);
     let mut plist = vec![0u8; pi_size as usize];
@@ -877,6 +908,7 @@ pub fn build<'a>(
         image: new,
         kexts,
         exports,
+        early,
     })
 }
 
@@ -1034,11 +1066,13 @@ mod tests {
             id: "org.example.test.z",
             info,
             exe: &exe,
+            early: false,
         }];
         let built = build(
             &kexts,
             0xffff_fe00_0600_0000,
             0xffff_fe00_0700_0000,
+            0,
             &[0u8; 16],
             &BTreeMap::new(),
             &mut |_a| {},
@@ -1052,6 +1086,7 @@ mod tests {
             id: "org.example.test.z",
             info,
             exe: &bigger_exe,
+            early: false,
         }];
         assert!(size(&bigger).unwrap() > size(&kexts).unwrap());
     }
@@ -1086,6 +1121,7 @@ mod tests {
                 id: "org.example.p",
                 info: info.as_bytes(),
                 exe: &[],
+                early: false,
             }];
             let reserve = prelink_reserve(&kexts).unwrap();
             assert_eq!(reserve, need(pad).next_multiple_of(PAGE as usize) as u64);
@@ -1142,8 +1178,9 @@ mod tests {
                 id,
                 info,
                 exe: &exe,
+                early: false,
             }];
-            build(&kexts, 0, 0, &[0; 16], &BTreeMap::new(), &mut |_| {}).map(|b| b.image)
+            build(&kexts, 0, 0, 0, &[0; 16], &BTreeMap::new(), &mut |_| {}).map(|b| b.image)
         };
         // Its fields end at +0xac, so the last place it fits is 0x8000 - 0xac.
         assert!(build_at(0x8000 - 0xac).is_ok());
@@ -1173,8 +1210,9 @@ mod tests {
                 id,
                 info,
                 exe: &exe,
+                early: false,
             }];
-            let e = build(&kexts, 0, 0, &[0; 16], &BTreeMap::new(), &mut |_| {})
+            let e = build(&kexts, 0, 0, 0, &[0; 16], &BTreeMap::new(), &mut |_| {})
                 .map(|b| b.image)
                 .unwrap_err();
             assert_eq!(size(&kexts).unwrap_err(), e);
@@ -1229,15 +1267,17 @@ mod tests {
             id: "ai.aneesiqbal.ambrosia.example.hello",
             info: &info,
             exe: &exe,
+            early: false,
         }];
         if let (Some(e2), Some(i2)) = (exe2.as_ref(), info2.as_ref()) {
             kexts.push(KextInput {
                 id: "ai.aneesiqbal.ambrosia.example.hello2",
                 info: i2,
                 exe: e2,
+                early: false,
             });
         }
-        let aux = build(&kexts, slide, boot_lo, &boot_uuid, &symbols, &mut |a| {
+        let aux = build(&kexts, slide, boot_lo, 0, &boot_uuid, &symbols, &mut |a| {
             std::eprintln!("{a}");
         })
         .unwrap()

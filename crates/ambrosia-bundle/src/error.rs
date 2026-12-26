@@ -67,9 +67,6 @@ pub enum Error {
     /// A kext's `CFBundleIdentifier` holds a NUL character: its Info.plist's
     /// path in the bundle.
     IdNul(String),
-    /// An entry of `Kernel.Add` has an `Early` key, which the firmware
-    /// refuses: the entry's key path, such as `Kernel.Add[0]`.
-    Early(String),
     /// A kext the configuration names whose Info.plist is not in the bundle:
     /// its `BundlePath`.
     NoKext(String),
@@ -117,7 +114,7 @@ fn expected(key: &str) -> (&'static str, bool) {
         "DisplayNode" => ("a string, or an array of strings", false),
         "Kernel" | "Graphics" => ("a dictionary", false),
         "Add" | "Patch" | "Redirect" | "ExportVtableDiscriminators" => ("an array", false),
-        "Enabled" => ("a boolean, <true/> or <false/>", false),
+        "Enabled" | "Early" => ("a boolean, <true/> or <false/>", false),
         "Find" | "Replace" => ("data, base64 in <data>", true),
         "CsrActiveConfig" | "Count" | "Expect" => ("an integer", false),
         "BundlePath" | "Identifier" | "Symbol" | "To" | "CFBundleIdentifier" => ("a string", true),
@@ -238,11 +235,6 @@ impl fmt::Display for Error {
                 f,
                 "{file}: CFBundleIdentifier holds a NUL character; the firmware names the kext \
                  in the Auxiliary KC by a string a NUL ends"
-            ),
-            Error::Early(key) => write!(
-                f,
-                "config.plist: {key} has an Early key, but Ambrosia places every kext in the \
-                 Auxiliary KC and has no Early"
             ),
             Error::NoKext(path) => write!(
                 f,

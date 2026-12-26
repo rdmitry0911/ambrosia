@@ -50,9 +50,10 @@ well, so an absolute value there is added twice and wraps.
 **The kernel maps the Auxiliary KC early and starts its kexts late.**
 `arm_vm_init` applies the collection's fixups and maps its code executable,
 before the kernel starts another CPU or a driver. Only registering and
-starting the kexts waits for early user space. So a redirect into a placed
-kext works from the end of `arm_vm_init` on, before the kext's constructors
-and start routine have run. `arm_init` calls some functions, `_kprintf`
+starting the kexts waits for early user space, unless the Boot KC's prelink
+info names them (`Early`). So a redirect into a placed kext works from the
+end of `arm_vm_init` on, before the kext's constructors and start routine
+have run. `arm_init` calls some functions, `_kprintf`
 among them, before that, when the kext is mapped but its pointers are not
 yet rebased; a kext that stores to one then breaks the chain, and the
 kernel panics as it starts the kext

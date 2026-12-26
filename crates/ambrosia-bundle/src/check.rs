@@ -97,6 +97,7 @@ pub fn check(archive: &[u8]) -> Result<Summary, Error> {
             id: &k.id,
             info: k.info,
             exe: k.executable,
+            early: k.early,
         })
         .collect();
     if !aux.is_empty() {
@@ -172,7 +173,6 @@ fn config_error(e: config::Error) -> Error {
         config::Error::DisplayNodeTwice(name) => Error::DisplayNodeTwice(name),
         config::Error::KextTwice(id) => Error::KextTwice(id),
         config::Error::IdNul(file) => Error::IdNul(file),
-        config::Error::Early(i) => Error::Early(format!("Kernel.Add[{i}]")),
         config::Error::NoKext(path) => Error::NoKext(path),
         config::Error::NoExecutable(path) => Error::NoExecutable(path),
         config::Error::NoCode(path) => Error::NoCode(path),

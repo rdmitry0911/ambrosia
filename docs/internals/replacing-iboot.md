@@ -184,6 +184,20 @@ pointers are still chained fixups there, and a store to one ends the chain
 early: the kernel leaves the rest of the page's pointers raw, and panics on
 the kext's start routine.
 
+**Kexts registered early.** User space's part is `kernelmanagerd`'s
+request to load the Auxiliary KC, which it sends after its checks of the
+kexts on the disk. Under emulation that can come more than a minute into
+user space, too late for WindowServer, which waits 30 s for a display.
+The kernel registers the kexts of the Boot KC's prelink info itself, before
+it starts IOKit's first driver, and it takes each kext's address from its
+dictionary, without asking which collection the address is in. So for a
+kext marked `Early`, Ambrosia writes the dictionary to the Boot KC's
+`_PrelinkInfoDictionary` instead of the Auxiliary KC's. The kernel adds the
+Boot KC's slide to the addresses there, so they are the kext's run-time
+addresses less that slide, and its `kmod_info.address` is 0, which the
+kernel then fills in. The dictionaries go in the slack at the end of the
+Boot KC's `__PRELINK_INFO`.
+
 Ambrosia also records what it placed under `/chosen/ambrosia`, for code
 that runs in the kernel to find ([the handover](handover.md)).
 
@@ -335,10 +349,10 @@ Ambrosia never writes `TTBR1_EL1`, which QEMU resets to zero.
   memory map points at an empty page.
 - **Apple's paravirtual devices.** Ambrosia has no driver, configuration
   key or handover field for them, and removes their nodes.
-- **Kexts in the Boot KC.** Every kext goes in the Auxiliary KC, whose
-  kexts the kernel starts once early user space runs, though a redirect
-  can reach their code before. Making a kext a member of the
-  Boot KC would need the collection rebuilt with room for it: its later
+- **Kexts in the Boot KC.** Every kext goes in the Auxiliary KC, though
+  the Boot KC's prelink info can name it, for the kernel to register it
+  with its own (`Early`, above). Making a kext a member of the Boot KC
+  would need the collection rebuilt with room for it: its later
   segments moved, and every reference into them, pointers and code alike,
   re-encoded. Ambrosia doesn't do it
   ([the Boot KC's layout](lessons-learned.md#kernel-collections-and-kexts)).

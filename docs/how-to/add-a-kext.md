@@ -26,8 +26,9 @@ guest that the kernel started it.
    Info.plist keys as they are.
 3. As it sets up its memory, the kernel maps the Auxiliary kernel
    collection and rebases and signs the kexts' pointers itself. Once early
-   user space runs, it treats each kext as any kext in an Auxiliary
-   collection: it calls the kext's `kmod_info` start routine, and starts
+   user space runs, or before it for a kext marked
+   [`Early`](../configuration.md#kernel--add), it treats each kext as any
+   kext in an Auxiliary collection: it calls the kext's `kmod_info` start routine, and starts
    the IOService classes its `IOKitPersonalities` match.
 
 The kext needs no code signature, trust cache entry or `kmutil` step. The
@@ -115,8 +116,10 @@ The kernel reads the rest, as it does for any kext:
 
 ### Code that runs before user space
 
-The kernel starts the kext only once early user space runs. Code that must
-run sooner, such as a stand-in for what a driver asks of the machine as it
+The kernel starts the kext only once early user space runs. A kext whose
+drivers must be there by then sets `Early` in its entry of
+[`Kernel` > `Add`](../configuration.md#kernel--add), and the kernel starts
+it with its own kexts. Code that must run sooner, such as a stand-in for what a driver asks of the machine as it
 mounts the root volume, takes the calls of one of the kernel collection's
 functions, with [`Kernel` > `Redirect`](../configuration.md#kernel--redirect).
 The kernel maps the kext's code, constants and variables, and rebases and

@@ -408,6 +408,15 @@ developer mode force-enabled, as the machine reports it.
 [Replacing iBoot](internals/replacing-iboot.md#the-auxiliary-kernel-collection)
 describes the collection in full.
 
+A kext the configuration marks `Early` is in the collection too, but its
+prelink dictionary goes in the Boot KC's prelink info, for the kernel to
+register it with its own kexts, before user space. The log then says how
+many there are:
+
+```text
+ambrosia: Boot KC: <count> kext(s) registered with the kernel's own
+```
+
 Ambrosia advertises the collection in `/chosen/memory-map` as `AuxKC` and
 `AuxKC-mach_header`, as the Boot KC is advertised. It also records the
 kernel collection's base and each placed kext's base and size under
