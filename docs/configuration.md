@@ -210,10 +210,14 @@ driver among them. Its code is in the Auxiliary KC like any other's, but
 Ambrosia names it in the Boot KC's list of kexts, so the kernel registers
 it, and matches its `IOKitPersonalities`, as it does its own kexts'. Its
 start routine and drivers then run before user space, the BSD part of the
-kernel or the root volume is there, so it must not count on them. A kext
-that an early kext's `OSBundleLibraries` names must be early too. Code
+kernel or the root volume is there, so it must not count on them. Code
 that must run sooner still can take the calls of a kernel function
 ([`Kernel` > `Redirect`](#kernel--redirect)).
+
+A configuration can have early kexts and others. Each kext of the
+configuration that an early kext's `OSBundleLibraries` names must be early
+too, since the kernel has to have it registered to start the one that
+needs it. Neither Ambrosia nor `ambrosia-bundle` checks this.
 
 The list has room for about 9 KB of the early kexts' Info.plists on macOS
 14, and for more on later releases. Where that isn't enough, Ambrosia takes

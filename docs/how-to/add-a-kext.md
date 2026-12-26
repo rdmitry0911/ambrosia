@@ -28,8 +28,8 @@ guest that the kernel started it.
    collection and rebases and signs the kexts' pointers itself. Once early
    user space runs, or before it for a kext marked
    [`Early`](../configuration.md#kernel--add), it treats each kext as any
-   kext in an Auxiliary collection: it calls the kext's `kmod_info` start routine, and starts
-   the IOService classes its `IOKitPersonalities` match.
+   kext in an Auxiliary collection: it calls the kext's `kmod_info` start
+   routine, and starts the IOService classes its `IOKitPersonalities` match.
 
 The kext needs no code signature, trust cache entry or `kmutil` step. The
 guest runs with developer mode force-enabled, as the `vmapple` machine
@@ -119,10 +119,14 @@ The kernel reads the rest, as it does for any kext:
 The kernel starts the kext only once early user space runs. A kext whose
 drivers must be there by then sets `Early` in its entry of
 [`Kernel` > `Add`](../configuration.md#kernel--add), and the kernel starts
-it with its own kexts. Code that must run sooner, such as a stand-in for what a driver asks of the machine as it
-mounts the root volume, takes the calls of one of the kernel collection's
-functions, with [`Kernel` > `Redirect`](../configuration.md#kernel--redirect).
-The kernel maps the kext's code, constants and variables, and rebases and
+it with its own kexts. The configuration's other kexts that its
+`OSBundleLibraries` names must set `Early` too.
+
+Code that must run sooner, such as a stand-in for what a driver asks of
+the machine as it mounts the root volume, takes the calls of one of the
+kernel collection's functions, with
+[`Kernel` > `Redirect`](../configuration.md#kernel--redirect). The kernel
+maps the kext's code, constants and variables, and rebases and
 signs its pointers, before it starts any driver or another CPU, so the jump
 works from then on. A function the kernel calls even earlier, such as
 `_kprintf`, must not be redirected: the kext's pointers aren't final yet.
