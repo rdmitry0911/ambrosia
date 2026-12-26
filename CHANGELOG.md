@@ -5,7 +5,7 @@ Every release of Ambrosia, newest first. The format follows
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each
 release's image is published with the release.
 
-## Unreleased
+## 0.1.6 - Kexts that start before user space
 
 - `Early` in an entry of `Kernel` > `Add` has the kernel register that kext
   with its own, before user space, instead of once macOS's `kernelmanagerd`
@@ -13,6 +13,9 @@ release's image is published with the release.
   minute, longer than WindowServer waits for a display. The entry's kext
   stays in the Auxiliary KC, and SIP stays on. An `Early` key stopped the
   boot before ([docs/configuration.md](docs/configuration.md#kernel--add)).
+- `Early` was booted under emulation with macOS 14, 15 and 26, and on a Mac
+  under Hypervisor.framework with macOS 14. It has not been run with
+  macOS 27, or under KVM. A bundle without the key boots as it did.
 
 ## 0.1.5 - The boot logo and SIP flags
 
