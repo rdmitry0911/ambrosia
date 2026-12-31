@@ -7,6 +7,12 @@ release's image is published with the release.
 
 ## Unreleased
 
+- A kext whose data segments have a zerofill tail before another segment
+  (`__DATA` with bss, then `__DATA_CONST`) is placed right: its fixups, symbols
+  and sections count from the segments' addresses, not from their file offsets.
+- The UEFI application boots a kernel collection from the ESP,
+  `\EFI\OC\kernelcache`, in place of Preboot's when the file is there: for a
+  kernel built from source.
 - `DeviceTree` > `Add` adds device tree nodes the configuration gives
   whole, each at its path and with only its properties, after Ambrosia
   fills in the tree, for a kernel driver that must find its node from the

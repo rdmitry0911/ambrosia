@@ -305,7 +305,7 @@ impl<'a> Kext<'a> {
         if !segments.iter().any(header_in) {
             return Err(Error::HeaderOutside);
         }
-        let (fixups, imports) = parse_chained(d, chained.ok_or(Error::NoFixups)?)?;
+        let (fixups, imports) = parse_chained(d, &segments, chained.ok_or(Error::NoFixups)?)?;
         let (symoff, nsyms, stroff) = symtab.ok_or(Error::NoKmodInfo)?;
         let kmod_info =
             find_symbol(d, symoff, nsyms, stroff, b"_kmod_info")?.ok_or(Error::NoKmodInfo)?;
@@ -375,7 +375,13 @@ fn find_symbol(
     for i in 0..nsyms {
         let e = symoff + 16 * i;
         let strx = u32_at(d, e)? as usize;
+        let n_type = d.get(e + 4).copied().ok_or(Error::Truncated)?;
         let value = u64_at(d, e + 8)?;
+        // A debug build (-g) carries a stab with the same name first (N_GSYM
+        // `_kmod_info`, value 0); only a symbol defined in a section counts.
+        if n_type & N_STAB != 0 || n_type & N_TYPE != N_SECT {
+            continue;
+        }
         if cstr_at(d, stroff + strx)? == want {
             return Ok(Some(value));
         }
@@ -383,6 +389,11 @@ fn find_symbol(
     Ok(None)
 }
 
+/// `nlist_64.n_type`: any of these bits make the entry a debugging stab.
+const N_STAB: u8 = 0xe0;
+/// `nlist_64.n_type`: the type field, and its value for a symbol defined in a section.
+const N_TYPE: u8 = 0x0e;
+const N_SECT: u8 = 0x0e;
 const DYLD_CHAINED_IMPORT: u32 = 1;
 const DYLD_CHAINED_PTR_ARM64E_KERNEL: u16 = 7;
 
@@ -392,6 +403,7 @@ const DYLD_CHAINED_PTR_ARM64E_KERNEL: u16 = 7;
 /// misread it.
 fn parse_chained(
     d: &[u8],
+    segments: &[Segment],
     (off, _size): (usize, usize),
 ) -> Result<(Vec<Fixup>, Vec<String>), Error> {
     let starts_off = off + u32_at(d, off + 4)? as usize;
@@ -446,7 +458,17 @@ fn parse_chained(
                 .checked_add(p as u64 * page_size + u64::from(start))
                 .ok_or(Error::Truncated)?;
             loop {
-                let raw = u64_at(d, loc as usize)?;
+                // `loc` is the slot's vm offset from the kext's base (what a
+                // fixup carries); its word is read at the slot's file position
+                // in the segment that holds it. They differ once an earlier
+                // segment has a zerofill tail (vAirport: `__DATA` with bss and
+                // `__common` before `__DATA_CONST`).
+                let file = segments
+                    .iter()
+                    .find(|s| loc >= s.vmaddr && loc - s.vmaddr < s.vmsize)
+                    .map(|s| loc - s.vmaddr + s.fileoff)
+                    .ok_or(Error::Truncated)?;
+                let raw = u64_at(d, file as usize)?;
                 let auth = raw >> 63 & 1 != 0;
                 let bind = raw >> 62 & 1 != 0;
                 let next = raw >> 51 & 0x7ff;

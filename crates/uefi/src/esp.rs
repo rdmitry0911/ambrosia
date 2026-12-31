@@ -167,6 +167,13 @@ fn kext_dir(bundle_path: &str) -> String {
     format!("{OC}{}", p.replace('/', "\\"))
 }
 
+/// A kernel collection on the ESP, `\EFI\OC\kernelcache` (an IM4P or IMG4 as
+/// Preboot has it), which then boots in place of Preboot's: for a kernel built
+/// from source, such as one for a CPU without the 16 KiB translation granule.
+pub fn kernelcache(bs: &BootServices, image: Handle) -> Result<Option<Vec<u8>>, String> {
+    Volume::of(bs, image)?.read(&format!("{OC}kernelcache"))
+}
+
 /// Reads the configuration and the files it names into a bundle. The bytes
 /// live as long as the boot: nothing frees them.
 pub fn bundle(bs: &BootServices, image: Handle) -> Result<Bundle<'static>, String> {

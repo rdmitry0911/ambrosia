@@ -83,9 +83,14 @@ fn span_mut(d: &mut [u8], at: u64, len: u64) -> Option<&mut [u8]> {
 /// does not hold) still resolves. The collection reserves `vmsize`, so that
 /// tail is real, zeroed space.
 pub(crate) struct Seg {
-    /// Original file offset in the kext; equals the segment's base-relative
-    /// vmaddr, which is what a fixup offset into this segment carries.
+    /// Original file offset in the kext: where `place_one` copies the bytes
+    /// from. It equals `vmaddr` only while no earlier segment has a zerofill
+    /// tail; a kext whose `__DATA` (bss, `__common`) comes before
+    /// `__DATA_CONST` has its later segments at a file offset below their vmaddr.
     pub(crate) fileoff: u64,
+    /// The segment's base-relative vmaddr: what a fixup offset into this
+    /// segment (a slot location or a rebase target) and a symbol value carry.
+    pub(crate) vmaddr: u64,
     /// Original file size: how many bytes `place_one` copies.
     pub(crate) filesize: u64,
     /// Original VM size: the segment's extent, covering any zerofill tail.
@@ -113,8 +118,8 @@ pub(crate) struct Placement {
 /// and the file position in the new collection.
 pub(crate) fn place_off(p: &Placement, o: u64) -> Option<(u64, u64)> {
     p.segs.iter().find_map(|s| {
-        if o >= s.fileoff && o - s.fileoff < s.vmsize {
-            Some((s.va + (o - s.fileoff), s.pos + (o - s.fileoff)))
+        if o >= s.vmaddr && o - s.vmaddr < s.vmsize {
+            Some((s.va + (o - s.vmaddr), s.pos + (o - s.vmaddr)))
         } else {
             None
         }
@@ -125,7 +130,7 @@ pub(crate) fn place_off(p: &Placement, o: u64) -> Option<(u64, u64)> {
 /// position in the new collection, if they lie in one placed segment.
 pub(crate) fn place_span(p: &Placement, o: u64, len: u64) -> Option<u64> {
     p.segs.iter().find_map(|s| {
-        let into = o.checked_sub(s.fileoff)?;
+        let into = o.checked_sub(s.vmaddr)?;
         (into.checked_add(len)? <= s.vmsize).then_some(s.pos + into)
     })
 }
@@ -272,6 +277,11 @@ fn rewrite_sub_header(new: &mut [u8], p: &Placement) -> Result<(), KextError> {
                 // offset; a segment we did not place (empty, or __LINKEDIT)
                 // collapses to the kext's base so it stays inside the extent.
                 let fileoff = get_u64(c, 40).ok_or(SHORT)?;
+                // The segment's own vmaddr, read before it is overwritten: a
+                // section's `addr` counts from it, not from `fileoff` (they
+                // differ after an earlier segment's zerofill tail, e.g.
+                // vAirport's `__DATA_CONST` with `__mod_init_func`).
+                let vmaddr = get_u64(c, 24).ok_or(SHORT)?;
                 let placed = p.segs.iter().find(|s| s.fileoff == fileoff);
                 let (pos, va) = placed.map_or((base, p.load_addr), |s| (s.pos, s.va));
                 put_u64(c, 24, va).ok_or(SHORT)?; // vmaddr (unslid; the kernel slides it)
@@ -283,7 +293,7 @@ fn rewrite_sub_header(new: &mut [u8], p: &Placement) -> Result<(), KextError> {
                 let nsects = get_u32(c, 64).ok_or(SHORT)?;
                 for i in 0..nsects as usize {
                     let so = 72 + 80 * i;
-                    let secoff = get_u64(c, so + 32).ok_or(SHORT)?.wrapping_sub(fileoff);
+                    let secoff = get_u64(c, so + 32).ok_or(SHORT)?.wrapping_sub(vmaddr);
                     // addr (unslid), and offset
                     put_u64(c, so + 32, va.wrapping_add(secoff)).ok_or(SHORT)?;
                     let offset = match placed {
@@ -320,6 +330,50 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    /// A segment after an earlier one's zerofill tail sits at a file offset
+    /// below its vmaddr (vAirport: `__DATA` with bss and `__common`, then
+    /// `__DATA_CONST` at file 0xd8000, vmaddr 0x110000). Fixups carry the
+    /// vmaddr, so that is what resolves; the file offset does not.
+    #[test]
+    fn place_off_uses_vmaddr_after_a_zerofill_gap() {
+        let p = Placement {
+            segs: vec![
+                Seg {
+                    fileoff: 0xd4000,
+                    vmaddr: 0xd4000,
+                    filesize: 0x4000,
+                    vmsize: 0x3c000,
+                    pos: 0x8000,
+                    va: 0x8000,
+                },
+                Seg {
+                    fileoff: 0xd8000,
+                    vmaddr: 0x110000,
+                    filesize: 0xc000,
+                    vmsize: 0xc000,
+                    pos: 0x44000,
+                    va: 0x44000,
+                },
+            ],
+            load_addr: 0,
+            code_size: 0,
+            kmod_addr: 0,
+        };
+        // a vtable slot in __DATA_CONST, by its vmaddr
+        assert_eq!(place_off(&p, 0x1109e0), Some((0x449e0, 0x449e0)));
+        // a pointer into __DATA's bss (__common), past its file bytes
+        assert_eq!(
+            place_off(&p, 0xd43d0 + 0x1000),
+            Some((0x8000 + 0x13d0, 0x8000 + 0x13d0))
+        );
+        // __DATA_CONST's file offset is not one of its addresses
+        assert_eq!(
+            place_off(&p, 0xd8000 + 0x10),
+            Some((0x8000 + 0x4010, 0x8000 + 0x4010))
+        );
+        assert_eq!(place_off(&p, 0x11c000), None);
+    }
+
     /// A fixup offset into a segment's zerofill tail, past `filesize` but
     /// within `vmsize`, maps through the placement, because the collection
     /// reserves the segment's full virtual size: a rebase from a kext's data
@@ -329,6 +383,7 @@ mod tests {
         let p = Placement {
             segs: vec![Seg {
                 fileoff: 0x28000,
+                vmaddr: 0x28000,
                 filesize: 0x10000,
                 vmsize: 0x1c000,
                 pos: 0x1000,

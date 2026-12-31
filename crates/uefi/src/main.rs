@@ -474,7 +474,14 @@ fn load(image: efi::Handle, st: &efi::SystemTable, bs: &efi::BootServices) -> Re
     let ecid = config
         .ecid
         .ok_or("the configuration has no Misc > Security > ApECID, the guest's ECID")?;
-    let found = read_disks(bs)?;
+    let mut found = read_disks(bs)?;
+    if let Some(kc) = esp::kernelcache(bs, image)? {
+        log!(
+            "kernel collection from the ESP: \\EFI\\OC\\kernelcache, {} bytes",
+            kc.len()
+        );
+        found.kernel = kc;
+    }
     let rnd = rng(bs).unwrap_or(timer() as u32);
     let cpus = fdt::cpus(st).unwrap_or(1);
     log!("{cpus} CPUs, ECID {ecid:#x}");

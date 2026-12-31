@@ -155,7 +155,7 @@ pub(crate) fn parse<'a>(ki: &KextInput<'a>) -> Result<kext::Kext<'a>, Error> {
     // memory size.
     let holds_kmod_info = |s: &kext::Segment| {
         k.kmod_info
-            .checked_sub(s.fileoff)
+            .checked_sub(s.vmaddr)
             .and_then(|into| into.checked_add(KMOD_INFO_FIELDS))
             .is_some_and(|end| end <= s.vmsize)
     };
@@ -630,6 +630,7 @@ pub fn build_with_exports(
                 // real, zeroed space and a rebase into it resolves.
                 placements[ki].segs.push(Seg {
                     fileoff: s.fileoff,
+                    vmaddr: s.vmaddr,
                     filesize: s.filesize,
                     vmsize: s.vmsize,
                     pos: content_off,

@@ -60,7 +60,7 @@ virt: ## Build the image for QEMU's stock virt machine, target/ambrosia-virt.bin
 	@ls -l target/ambrosia-virt.bin
 
 uefi: ## Build the UEFI application for stock AAVMF on QEMU's virt machine, target/ambrosia.efi.
-	cd crates/uefi && cargo build $(CARGO_FLAGS) --release
+	cd crates/uefi && cargo build $(CARGO_FLAGS) --release --config 'target.aarch64-unknown-uefi.rustflags=[$(foreach f,$(REMAP),"$(f)",)]'
 	cp target/aarch64-unknown-uefi/release/ambrosia.efi target/ambrosia.efi
 	@ls -l target/ambrosia.efi
 

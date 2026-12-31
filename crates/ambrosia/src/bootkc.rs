@@ -390,6 +390,7 @@ pub fn inject(
             f.next = end;
             p.segs.push(Seg {
                 fileoff: s.fileoff,
+                vmaddr: s.vmaddr,
                 filesize: s.filesize.min(s.extent),
                 vmsize: s.extent,
                 pos: va - lo,
