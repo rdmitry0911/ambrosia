@@ -119,10 +119,12 @@ An array of kexts to add, each a dictionary:
   bundle must hold `Contents/Info.plist` there, an XML property list with a
   `CFBundleIdentifier`. If the Info.plist names a `CFBundleExecutable`, the
   bundle must hold `Contents/MacOS/<name>` too.
+- `Early`, a boolean, default false: place the kext in the Boot KC itself
+  rather than in the Auxiliary KC (below).
 - `Enabled`, a boolean, default true. An entry set to false is skipped.
 
-Ambrosia places every enabled kext that has an executable in one Auxiliary
-kernel collection that it builds in memory, and the kernel loads it and
+Ambrosia places every enabled kext that has an executable and isn't
+`Early` in one Auxiliary kernel collection that it builds in memory, and the kernel loads it and
 starts the kexts with SIP on and nothing done in the guest. No kext
 signature or trust-cache entry is needed: the guest runs with developer
 mode force-enabled, as the `vmapple` machine reports it. A placed kext's
@@ -136,7 +138,21 @@ segment must come first in the file, and its other segments with contents,
 but `__LINKEDIT`, must be `__TEXT_EXEC`, `__DATA_CONST`, `__OBJC_CONST` or
 `__DATA`.
 A kext built against the macOS SDK's Kernel.framework, with no KDK, can
-meet all of this. [Adding a kext](how-to/add-a-kext.md) walks through
+meet all of this.
+
+The kernel loads the Auxiliary KC only once early user space runs. A kext
+the boot needs before then, such as one a volume's mount waits on, is
+`Early`: Ambrosia places it in the Boot KC, as kcgen places Apple's kexts,
+and the kernel knows it from its first moments. Its segments go in the
+free space the Boot KC's own segments end with, so it must be small:
+about 12 KiB of each of `__TEXT`, `__TEXT_EXEC` and `__DATA_CONST` on the
+26.x collections tested, and less of `__DATA`. A kext that doesn't fit
+stops the boot with
+`boot failed: kext <id>: the Boot KC has no room left for it in a segment`.
+It gets a fileset entry and a prelink dictionary like any Boot KC kext,
+so its personalities match as Apple's do, and its pointers are rebased
+and signed by the kernel's first pass over the collection's chained
+fixups ([the boot process](boot-process.md#placing-early-kexts)). [Adding a kext](how-to/add-a-kext.md) walks through
 building one, and
 [`examples/hello-kext`](../examples/hello-kext/README.md) is a minimal kext
 to start from.
@@ -214,6 +230,36 @@ Set `Expect` for a patch that must land, so a kernel collection the patch
 no longer fits stops the boot with a named error instead of booting
 unpatched. A patch whose `Identifier` names no entry stops the boot too,
 with `boot failed: Kernel.Patch names <id>, which is not an entry of the kernel collection`.
+
+### Kernel > Redirect
+
+An array of functions of the kernel collection whose callers go to a
+placed kext's function instead, each a dictionary:
+
+- `Identifier`, a string, required: the bundle identifier of the entry
+  that defines the function, `com.apple.kernel` for the kernel itself.
+- `Symbol`, a string, required: the function's symbol, as the kernel
+  collection's symbol tables name it, such as
+  `__ZN12ExampleClass7examineEPv`.
+- `To`, a string, required: the symbol of the function that takes its
+  calls, which a kext under `Kernel` > `Add` exports, such as
+  `_example_examine`.
+- `Enabled`, a boolean, default true. A redirect set to false is skipped.
+
+Ambrosia replaces the function's first 16 bytes with a jump to the kext's
+function at its run-time address: `ldr x16` of the address, then
+`br x16`. The kext's function takes the same arguments and returns what
+the function would; it must be ready when the function is first called,
+so a function the kernel calls before user space needs an `Early` kext.
+Each redirect logs where it jumps:
+
+```text
+ambrosia: redirect __ZN12ExampleClass7examineEPv -> _example_examine at 0xfffffe0028a59000
+```
+
+A redirect whose `Identifier` names no entry, whose `Symbol` the
+collection doesn't define, or whose `To` no placed kext exports stops the
+boot with `boot failed: Kernel.Redirect <symbol> -> <to>: <why>`.
 
 ### Kernel > ExportVtableDiscriminators
 
@@ -322,6 +368,149 @@ A name `/arm-io` already has stops the boot with
 `boot failed: /arm-io already has a node with display <i>'s name in Graphics.DisplayNode`,
 where `<i>` is the display's number, 0 for the first.
 
+### DeviceTree > Add
+
+An array of nodes to add to the device tree the kernel gets, each a
+dictionary:
+
+- `Path`, a string, required: where the node goes, a `/` and then the
+  names from the root down to the node's own, such as `/arm-io/example`.
+  No name may be empty.
+- `Properties`, a dictionary, default empty: the node's properties, each
+  key a property's name, of 1 to 31 bytes, and each value a string or data.
+  A string's value is its bytes and a NUL, and data's is its bytes as they
+  are. A number is given as data, little-endian and as wide as the property
+  is.
+- `PciFunction`, a dictionary, optional: a PCI function whose BARs give
+  the node its `reg` ([below](#a-nodes-reg-from-a-pci-function)).
+- `Enabled`, a boolean, default true. An entry set to false is skipped.
+
+```xml
+<key>DeviceTree</key>
+<dict>
+  <key>Add</key>
+  <array>
+    <dict>
+      <key>Path</key>
+      <string>/arm-io/example</string>
+      <key>Properties</key>
+      <dict>
+        <key>compatible</key>
+        <string>example,device</string>
+      </dict>
+    </dict>
+  </array>
+</dict>
+```
+
+It is for a kernel driver that attaches to a device tree node the guest's
+template lacks, and that must find the node from the boot's start: the
+kernel makes a service for each `/arm-io` node as it starts, and a process
+that reads the tree, such as IOMobileFramebuffer's count of displays
+([Graphics > DisplayNode](#graphics--displaynode)), reads it before any
+added kext runs.
+
+Ambrosia adds the nodes after it fills in the tree
+([the boot process](boot-process.md#the-device-tree)), so after it removes
+the template's nodes for devices the machine lacks, and in the order they
+are listed, so a node may go under one listed before it. Each goes under
+the node its path names without its last name, and its `name` is that last
+name, which is why `Properties` can't give a `name`. A node is added whole:
+it has its `name` and the properties its entry gives, in their order, and
+nothing else. In particular Ambrosia gives it no `reg`, `interrupts`,
+`interrupt-parent` or `AAPL,phandle`. The kernel maps a node's `reg` for the
+driver that matches the node, and takes its `interrupts` from its interrupt
+controller, so give them only for a device the machine has at that address
+and on that line. A node without `reg` is for a driver that finds its
+device's registers elsewhere, such as on PCIe.
+
+Ambrosia logs each node it adds, with its properties' names:
+
+```text
+ambrosia: device tree node /arm-io/example from DeviceTree.Add: name compatible
+```
+
+A path or property Ambrosia doesn't take stops the boot with
+`bad configuration: config.plist: DeviceTree.Add[<i>].Path is not a node's path, a / and names, none empty, such as /arm-io/example`
+or
+`bad configuration: config.plist: DeviceTree.Add[<i>].Properties.<name> is not a property Ambrosia adds: a name of 1 to 31 bytes other than name, with a string or data`.
+A node the tree already has at that path, from the template or from an
+entry before it, stops the boot with
+`boot failed: the device tree already has a node at DeviceTree.Add[<i>].Path`,
+and a parent the tree lacks with
+`boot failed: the device tree has no parent node for DeviceTree.Add[<i>].Path`,
+where `<i>` is the entry's index in `DeviceTree` > `Add`, 0 for the first.
+
+#### A node's reg from a PCI function
+
+A kernel driver that attaches to a device tree node can drive a device that
+sits on PCIe: its registers are then in one of the function's BARs, at the
+address the firmware assigned it, which the node's `reg` must name. A
+node's `PciFunction` says which:
+
+- `Bus`, an integer, default 0; `Device`, an integer from 0 to 31,
+  required; `Function`, an integer from 0 to 7, default 0: the function.
+- `Bars`, an array, required, not empty: the node's `reg`, one range for
+  each entry, in order. An entry is a dictionary of `Bar`, an integer from
+  0 to 5, required, the BAR's index; `Offset`, an integer, default 0, where
+  the range starts in the BAR; and `Size`, an integer, required and not 0,
+  the range's size.
+
+```xml
+<dict>
+  <key>Path</key>
+  <string>/arm-io/example</string>
+  <key>Properties</key>
+  <dict>
+    <key>compatible</key>
+    <string>example,device</string>
+  </dict>
+  <key>PciFunction</key>
+  <dict>
+    <key>Device</key>
+    <integer>2</integer>
+    <key>Bars</key>
+    <array>
+      <dict>
+        <key>Bar</key>
+        <integer>0</integer>
+        <key>Size</key>
+        <integer>16384</integer>
+      </dict>
+    </array>
+  </dict>
+</dict>
+```
+
+Only a firmware that assigns the BARs before Ambrosia runs can give their
+addresses: AAVMF, on QEMU's `virt`, for Ambrosia as a UEFI application.
+There the kernel keeps the address it finds in a BAR of a root-bus
+function. Ambrosia reads each BAR while the firmware still runs: it must be
+a memory BAR with an address inside the PCIe window, which Ambrosia sizes
+with the function's decoding off and puts back, and each range must lie
+inside it. The node's `reg` is then each range at its address under the
+node's parent, through the parent's `ranges`, after the properties
+`Properties` gives, which can't hold a `reg` of their own. Once the
+firmware is gone, Ambrosia turns on the function's memory decoding and bus
+mastering, which a PCI driver's start would and which none does for a
+function a node's driver owns. A function the kernel's PCIe driver must
+leave alone, as one that is busy under a node's driver, takes a node of its
+own under `/arm-io/pcie`, with the properties that driver reads, such as
+`pci-device-hidden`.
+
+Ambrosia logs each BAR and the range it gives, then the command register:
+
+```text
+ambrosia: /arm-io/example: 00:02.0 BAR0 0x10510000+0x4000, reg 0x10510000+0x4000
+ambrosia: /arm-io/example: 00:02.0 command 0x0000 -> 0x0006
+```
+
+A function that isn't there, or a BAR or range that doesn't fit, returns to
+the firmware with
+`DeviceTree.Add[<i>].PciFunction 00:02.0: <reason>`; under Ambrosia's
+own firmware, which assigns no BARs, the boot stops with
+`boot failed: DeviceTree.Add[<i>].PciFunction needs the function's BARs as the firmware assigned them, which only Ambrosia on UEFI reads`.
+
 ## Errors
 
 A bundle or configuration Ambrosia can't use stops the boot before the
@@ -347,6 +536,10 @@ the same problems on the host, with the firmware's own parsers.
   or `Graphics.DisplayNode[<i>]` for a name in an array: a node name is
   empty or holds a `/`, or the array is empty.
 - `bad configuration: config.plist: Graphics.DisplayNode names <name> twice`.
+- `bad configuration: config.plist: DeviceTree.Add[<i>].Path is not a node's path, a / and names, none empty, such as /arm-io/example`.
+- `bad configuration: config.plist: DeviceTree.Add[<i>].Properties.<name> is not a property Ambrosia adds: a name of 1 to 31 bytes other than name, with a string or data`:
+  a property's name is empty, longer than 31 bytes or `name`, or its value
+  is neither a string nor data.
 - `bad configuration: config.plist: Kernel.Add names <path>, but the bundle has no <path>/Contents/Info.plist`:
   the kext's `BundlePath` is not a kext in the bundle.
 - `bad configuration: the bundle has no <path>, which a kext's CFBundleExecutable names`:

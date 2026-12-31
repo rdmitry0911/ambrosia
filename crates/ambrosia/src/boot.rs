@@ -32,6 +32,7 @@ use crate::macho::{self, Header};
 use crate::pac;
 use crate::sha384::Sha384;
 use crate::tree::{self, Machine, Objects, PlacedKext, Placement};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -113,6 +114,8 @@ pub enum Error {
         /// The number of matches it did replace.
         done: u64,
     },
+    /// A redirect can't be made; the string says which and why.
+    Redirect(String),
     /// A kext the configuration names can't be placed: its bundle
     /// identifier, and why.
     Kext(String, KextError),
@@ -161,6 +164,7 @@ impl fmt::Display for Error {
                  don't fit in its 16 KiB header",
             ),
             Error::Place(what) => write!(f, "can't build the Auxiliary KC: {what}"),
+            Error::Redirect(what) => write!(f, "Kernel.Redirect {what}"),
             Error::NoPrelinkArray => f.write_str(
                 "the prelink info has no _PrelinkInfoDictionary array to add the kexts to",
             ),
@@ -183,6 +187,17 @@ pub enum KextError {
     Segment(String),
     /// Its layout, fixups or Info.plist can't be placed; the string says how.
     Place(&'static str),
+    /// Its segment doesn't fit the room left in the Boot KC's segment of
+    /// that name: the bytes it needs from its start in that room, and the
+    /// bytes the room has.
+    NoRoom {
+        /// The segment's name.
+        segment: &'static str,
+        /// The bytes the kext's segment needs, from the room's start.
+        need: u64,
+        /// The bytes the room has.
+        room: u64,
+    },
 }
 
 impl fmt::Display for KextError {
@@ -200,6 +215,15 @@ impl fmt::Display for KextError {
                  __DATA_CONST, __OBJC_CONST and __DATA"
             ),
             KextError::Place(what) => f.write_str(what),
+            KextError::NoRoom {
+                segment,
+                need,
+                room,
+            } => write!(
+                f,
+                "the Boot KC's {segment} has {room:#x} bytes left past what it uses, and the \
+                 kext's needs {need:#x} from there"
+            ),
         }
     }
 }
@@ -345,6 +369,25 @@ fn trust_caches(modules: &[&[u8]]) -> Vec<u8> {
     v
 }
 
+/// `b to` at `from`, if `to` is in reach: within 128 MiB either way, and
+/// both instruction-aligned.
+/// The SIP flags OpenCore would keep in NVRAM (`csr-active-config`), as the
+/// LocalPolicy's `lp-sip0`, in place of what the guest's own policy says: the
+/// kernel takes its SIP configuration from there.
+fn sip_override(dt: &mut Node, config: &Config<'_>) {
+    if let Some(csr) = config.csr_active_config
+        && let Some(asmb) = dt.find_mut("/chosen/asmb")
+    {
+        asmb.set_u64("lp-sip0", u64::from(csr));
+    }
+}
+
+fn branch(from: u64, to: u64) -> Option<u32> {
+    let off = to.wrapping_sub(from) as i64;
+    (off % 4 == 0 && (-(1 << 27)..(1 << 27)).contains(&off))
+        .then_some(0x1400_0000 | ((off >> 2) as u32 & 0x03ff_ffff))
+}
+
 /// Places everything for the kernel, below `limit`, and gives the handoff.
 /// `config` gives the kernel's command line, the kexts to place and the
 /// patches to apply. `seed` is the entropy the kernel's random seed and the
@@ -456,9 +499,24 @@ pub fn prepare(
     // placed below the Boot KC so its lowest segment lies below the Boot KC's
     // (the two guard panics in arm_vm_init). Reserve page-aligned room for the
     // whole collection in the block below it, under the trust caches.
+    // Kexts marked Early go in the Boot KC (bootkc.rs), the rest in the
+    // Auxiliary KC.
+    let early_kexts: Vec<crate::auxkc::KextInput<'_>> = config
+        .kexts
+        .iter()
+        .filter(|k| k.early)
+        .filter_map(|k| {
+            k.executable.map(|e| crate::auxkc::KextInput {
+                id: k.id.as_str(),
+                info: k.info,
+                exe: e,
+            })
+        })
+        .collect();
     let aux_kexts: Vec<crate::auxkc::KextInput<'_>> = config
         .kexts
         .iter()
+        .filter(|k| !k.early)
         .filter_map(|k| {
             k.executable.map(|e| crate::auxkc::KextInput {
                 id: k.id.as_str(),
@@ -540,6 +598,17 @@ pub fn prepare(
             "graphics driver: {displays} displays, but Graphics.DisplayNode names nodes for only {named}"
         ));
     }
+    for n in &config.tree_nodes {
+        let mut names: Vec<&str> = n.properties.iter().map(|(k, _)| k.as_str()).collect();
+        if n.pci.is_some() {
+            names.push("reg");
+        }
+        log(format_args!(
+            "device tree node {} from DeviceTree.Add: name {}",
+            n.path,
+            names.join(" ")
+        ));
+    }
 
     // Measure the device tree, now that the handover's nodes are known, from a
     // copy filled with placeholder addresses: its byte length is what the real
@@ -562,6 +631,8 @@ pub fn prepare(
         false,
     )
     .map_err(Error::Populate)?;
+    sip_override(&mut sized, config);
+    tree::add_nodes(&mut sized, &config.tree_nodes).map_err(Error::Populate)?;
     let dt_len = page_up(sized.size() as u64).ok_or(Error::Overflow("device tree"))?;
     drop(sized);
     let args_at = dt_at + dt_len;
@@ -637,16 +708,29 @@ pub fn prepare(
     // kext landed. This is the last read of the Boot KC in `kc`, so the borrow
     // ends here and the AuxKC can be written to RAM below.
     let aux_va = aux_at - phys_base + virt_base;
-    let (aux_image, placed): (Option<Vec<u8>>, Vec<PlacedKext<'_>>) = if aux_kexts.is_empty() {
+    let symbols = if early_kexts.is_empty() && aux_kexts.is_empty() {
+        BTreeMap::new()
+    } else {
+        Header::parse(kc)
+            .map_err(Error::Kernel)?
+            .all_symbols(kc)
+            .map_err(Error::Kernel)?
+    };
+    // The early kexts, placed in the Boot KC itself, unslid.
+    let (early_placed, early_exports) = if early_kexts.is_empty() {
+        (Vec::new(), BTreeMap::new())
+    } else {
+        crate::bootkc::inject(kc, lo, &early_kexts, &symbols, log)?
+    };
+    let mut aux_exports: BTreeMap<String, u64> = BTreeMap::new();
+    let (aux_image, mut placed): (Option<Vec<u8>>, Vec<PlacedKext<'_>>) = if aux_kexts.is_empty() {
         (None, Vec::new())
     } else {
         let boot_uuid = crate::auxkc::boot_kc_uuid(kc)
             .ok_or(Error::Place("the kernel collection has no LC_UUID"))?;
-        let symbols = Header::parse(kc)
-            .map_err(Error::Kernel)?
-            .all_symbols(kc)
-            .map_err(Error::Kernel)?;
-        let aux = crate::auxkc::build(&aux_kexts, aux_va, lo, &boot_uuid, &symbols, log)?;
+        let (aux, exports) =
+            crate::auxkc::build_with_exports(&aux_kexts, aux_va, lo, &boot_uuid, &symbols, log)?;
+        aux_exports = exports;
         // The handover: each placed kext's slid sub-header address and the span
         // of its segments, read from the AuxKC's fileset entry. The kernel loads
         // the AuxKC at aux_va, so a kext's runtime header is aux_va plus its
@@ -684,6 +768,56 @@ pub fn prepare(
         ));
         (Some(aux), placed)
     };
+    // The early kexts in the handover too, at their slid headers.
+    for (p, ki) in early_placed.iter().zip(&early_kexts) {
+        placed.push(PlacedKext {
+            id: ki.id,
+            base: p.base + slide,
+            size: p.size,
+        });
+    }
+
+    // The configuration's redirects: each function's first instructions
+    // become a jump to a placed kext's function at its runtime address, an
+    // early kext's slid, an AuxKC kext's where the kernel loads the AuxKC.
+    // x16 is the register a landing pad accepts an indirect branch from.
+    for r in &config.redirects {
+        if !h.entries.iter().any(|e| e.id == r.identifier) {
+            return Err(Error::NoEntry(r.identifier.clone()));
+        }
+        let missing =
+            |what: &str| Error::Redirect(alloc::format!("{} -> {}: {what}", r.symbol, r.to));
+        let from = *symbols
+            .get(&r.symbol)
+            .ok_or_else(|| missing("the kernel collection doesn't define the symbol"))?;
+        let early = early_exports.get(&r.to).map(|va| va + slide);
+        let to = early
+            .or_else(|| aux_exports.get(&r.to).map(|o| aux_va + o))
+            .ok_or_else(|| missing("no placed kext exports the target"))?;
+        let at = from
+            .checked_sub(lo)
+            .map(|a| a as usize)
+            .ok_or_else(|| missing("the symbol is below the collection"))?;
+        // An early kext's function is in the same collection, slid alike:
+        // within 128 MiB a direct branch reaches it in one instruction, which
+        // redirects a function shorter than the 16-byte stub too, such as a
+        // two-instruction `hvc #0; ret`.
+        match early.and_then(|t| branch(from + slide, t)) {
+            Some(b) => kc
+                .get_mut(at..at + 4)
+                .ok_or_else(|| missing("the symbol is past the collection"))?
+                .copy_from_slice(&b.to_le_bytes()),
+            None => {
+                let stub = kc
+                    .get_mut(at..at + 16)
+                    .ok_or_else(|| missing("the symbol is past the collection"))?;
+                stub[0..4].copy_from_slice(&0x5800_0050u32.to_le_bytes()); // ldr x16, #8
+                stub[4..8].copy_from_slice(&0xd61f_0200u32.to_le_bytes()); // br x16
+                stub[8..16].copy_from_slice(&to.to_le_bytes());
+            }
+        }
+        log(format_args!("redirect {} -> {} at {to:#x}", r.symbol, r.to));
+    }
     if let Some(aux) = &aux_image {
         // The collection must fit the room reserved for it from `size`, or it
         // would overrun up into the trust caches and the Boot KC placed just
@@ -765,6 +899,8 @@ pub fn prepare(
     };
     tree::populate(&mut dt, m, &objects, &at, &placed, &vtables, seed, false)
         .map_err(Error::Populate)?;
+    sip_override(&mut dt, config);
+    tree::add_nodes(&mut dt, &config.tree_nodes).map_err(Error::Populate)?;
     let dt_bytes = dt.serialize();
     let dt_mem = mem.bytes(dt_at, dt_len as usize).ok_or(Error::NoRoom)?;
     dt_mem.fill(0);
@@ -1197,6 +1333,22 @@ pub(crate) fn insert_prelink(
 }
 
 #[cfg(test)]
+mod branch_tests {
+    use super::branch;
+
+    #[test]
+    fn encodes_direct_branches_in_reach() {
+        assert_eq!(branch(0x1000, 0x1000), Some(0x1400_0000));
+        assert_eq!(branch(0x1000, 0x1008), Some(0x1400_0002));
+        assert_eq!(branch(0x1008, 0x1000), Some(0x17ff_fffe));
+        assert_eq!(branch(0, (1 << 27) - 4), Some(0x15ff_ffff));
+        assert_eq!(branch(1 << 27, 0), Some(0x1600_0000));
+        assert_eq!(branch(0, 1 << 27), None);
+        assert_eq!(branch(0, 2), None);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1337,6 +1489,10 @@ mod tests {
         assert_eq!(
             Error::Populate(tree::Error::DisplayNodeTaken(1)).to_string(),
             "/arm-io already has a node with display 1's name in Graphics.DisplayNode"
+        );
+        assert_eq!(
+            Error::Populate(tree::Error::TreeNodeTaken(0)).to_string(),
+            "the device tree already has a node at DeviceTree.Add[0].Path"
         );
     }
 

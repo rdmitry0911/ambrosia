@@ -57,7 +57,11 @@ A configuration bundle adds lines of its own:
 - `vtable-disc: ...` and `display node ...`, when the configuration asks
   for them, and `graphics driver: <n> displays, but Graphics.DisplayNode
   names nodes for only <m>` when the device drives more displays than the
-  configuration names nodes for.
+  configuration names nodes for;
+- `device tree node <path> from DeviceTree.Add: name <property>...`, one
+  for each node `DeviceTree` > `Add` adds, with its properties' names;
+  before it, for a node with a `PciFunction`, `<path>: <bus>:<device>.<function> BAR<n> <address>+<size>, reg <address>+<size>`
+  for each range, and after ExitBootServices `<path>: ... command <before> -> <after>`.
 
 ## After the log ends
 
@@ -146,6 +150,16 @@ read but couldn't be laid out:
 - `/arm-io already has a node with display <i>'s name in Graphics.DisplayNode`:
   `/arm-io` already has a node by the name `DisplayNode` gives display
   `<i>`, counting from 0.
+- `the device tree already has a node at DeviceTree.Add[<i>].Path`, or
+  `the device tree has no parent node for DeviceTree.Add[<i>].Path`: entry
+  `<i>` of `DeviceTree` > `Add`, counting from 0, names a node the tree has,
+  or a parent it lacks.
+- `DeviceTree.Add[<i>].PciFunction needs the function's BARs as the firmware assigned them, which only Ambrosia on UEFI reads`:
+  Ambrosia's own firmware assigns no BARs, so it can't give a node a `reg`
+  from them.
+- `a BAR of DeviceTree.Add[<i>].PciFunction is outside its parent node's ranges`:
+  the BAR's address is outside the addresses the node's parent maps, or the
+  parent's `ranges` aren't of two-cell addresses and sizes.
 - `the layout doesn't fit in RAM, or the kexts and trust caches don't fit below the kernel collection`:
   give the guest more memory, or place fewer kexts.
 - `the device tree template names no NVRAM region, or the aux disk's NVRAM region holds no valid bank`:

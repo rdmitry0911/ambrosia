@@ -1,0 +1,4 @@
+# The application builds from this directory, so that this file applies:
+# `make uefi` runs it here.
+[build]
+target = "aarch64-unknown-uefi"

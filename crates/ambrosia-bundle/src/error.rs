@@ -59,6 +59,21 @@ pub enum Error {
     DisplayNode(String),
     /// `Graphics.DisplayNode` gives two displays this name.
     DisplayNodeTwice(String),
+    /// A `DeviceTree.Add` node whose `Path` is not a node's path: the key's
+    /// path, such as `DeviceTree.Add[0].Path`.
+    TreePath(String),
+    /// A `DeviceTree.Add` node's property whose name or value the firmware
+    /// doesn't add: the key's path, such as
+    /// `DeviceTree.Add[0].Properties.compatible`.
+    TreeProperty(String),
+    /// A number of a `DeviceTree.Add` node's `PciFunction` out of range, an
+    /// empty `Bars`, or a range whose `Size` is 0 or whose end overflows: the
+    /// key's path, such as `DeviceTree.Add[0].PciFunction.Device`.
+    TreePci(String),
+    /// A `DeviceTree.Add` node that gives `reg` in its `Properties` and
+    /// through its `PciFunction`: the node's key path, such as
+    /// `DeviceTree.Add[0]`.
+    TreeRegTwice(String),
     /// A kext the configuration names whose Info.plist is not in the bundle:
     /// its `BundlePath`.
     NoKext(String),
@@ -96,18 +111,25 @@ pub enum Error {
 fn expected(key: &str) -> (&'static str, bool) {
     let name = key.rsplit('.').next().unwrap_or(key);
     if name.ends_with(']') {
-        // An element of ExportVtableDiscriminators or DisplayNode, the arrays
-        // of strings.
+        // An element of a PciFunction's Bars, an array of dictionaries; or of
+        // ExportVtableDiscriminators or DisplayNode, the arrays of strings.
+        if name.starts_with("Bars[") {
+            return ("a dictionary", false);
+        }
         return ("a string", false);
     }
     match name {
         "DisplayNode" => ("a string, or an array of strings", false),
-        "Kernel" | "Graphics" => ("a dictionary", false),
+        "Kernel" | "Graphics" | "DeviceTree" | "Properties" | "PciFunction" => {
+            ("a dictionary", false)
+        }
         "Add" | "Patch" | "ExportVtableDiscriminators" => ("an array", false),
+        "Bars" => ("an array", true),
         "Enabled" => ("a boolean, <true/> or <false/>", false),
         "Find" | "Replace" => ("data, base64 in <data>", true),
-        "Count" => ("an integer", false),
-        "BundlePath" | "Identifier" | "CFBundleIdentifier" => ("a string", true),
+        "Count" | "Bus" | "Function" | "Offset" => ("an integer", false),
+        "Device" | "Bar" | "Size" => ("an integer", true),
+        "BundlePath" | "Identifier" | "CFBundleIdentifier" | "Path" => ("a string", true),
         _ => ("a string", false),
     }
 }
@@ -210,6 +232,26 @@ impl fmt::Display for Error {
                 f,
                 "config.plist: Graphics.DisplayNode names {name} twice; each display needs a \
                  node of its own"
+            ),
+            Error::TreePath(key) => write!(
+                f,
+                "config.plist: {key} must be a node's path: a / and the names from the root \
+                 down, none empty, such as /arm-io/example"
+            ),
+            Error::TreeProperty(key) => write!(
+                f,
+                "config.plist: {key} must be a property the firmware adds: a name of 1 to 31 \
+                 bytes other than name, which comes from the path, with a <string> or <data>"
+            ),
+            Error::TreePci(key) => write!(
+                f,
+                "config.plist: {key} is out of range: Bus 0 to 255, Device 0 to 31, Function 0 \
+                 to 7, Bars not empty, Bar 0 to 5, and a Size not 0 whose end from Offset fits"
+            ),
+            Error::TreeRegTwice(key) => write!(
+                f,
+                "config.plist: {key} gives reg both in Properties and through PciFunction; the \
+                 firmware writes it from the function's BARs"
             ),
             Error::NoKext(path) => write!(
                 f,

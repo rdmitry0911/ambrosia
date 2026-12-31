@@ -17,5 +17,9 @@ bench = false
 [dependencies]
 ambrosia = { path = "../ambrosia" }
 
+[features]
+# Build for QEMU's stock `virt` machine (highmem=off) instead of vmapple.
+virt = []
+
 [lints]
 workspace = true

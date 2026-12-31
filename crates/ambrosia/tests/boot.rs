@@ -58,6 +58,7 @@ fn prepares_a_guest() {
         display: None,
         display_nodes: Vec::new(),
         avp_rtc: true,
+        io: None,
     };
     let files = Files {
         volume_group: &vg,
@@ -184,6 +185,7 @@ fn prepares_a_guest() {
     // is left as it is.
     let m = Machine {
         avp_rtc: false,
+        io: None,
         ..m.clone()
     };
     let mut ram = Ram {

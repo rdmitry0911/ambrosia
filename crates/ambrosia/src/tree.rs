@@ -8,6 +8,7 @@
 //! happens.
 
 use crate::adt::Node;
+use crate::config::TreeNode;
 use crate::graphics::Framebuffer;
 use crate::im4m::{self, Entry, Manifest, Value};
 use crate::sha384::{Sha384, sha384};
@@ -53,6 +54,48 @@ pub struct Machine {
     /// calendar time with: its ID register reads 0xf001, which is how iBoot
     /// tells.
     pub avp_rtc: bool,
+    /// Where the devices are, on a machine whose layout isn't
+    /// Virtualization.framework's: arm-io's nodes are moved there.
+    pub io: Option<IoLayout>,
+}
+
+/// The devices of a machine laid out unlike Virtualization.framework's, such
+/// as QEMU's stock `virt`: each an absolute address and size. arm-io then
+/// maps its children one to one onto physical addresses below 1 GiB, and
+/// the template's devices the machine lacks go.
+#[derive(Debug, Clone)]
+pub struct IoLayout {
+    /// The GICv3 distributor.
+    pub gic_dist: (u64, u64),
+    /// The GICv3 redistributors.
+    pub gic_redist: (u64, u64),
+    /// The PL011 the kernel's serial console uses.
+    pub uart: (u64, u64),
+    /// The PL031 clock.
+    pub rtc: (u64, u64),
+    /// The PL061 with the power button, and its interrupt (an INTID).
+    pub gpio: (u64, u64, u32),
+    /// The PCIe ECAM and the last bus it covers.
+    pub ecam: (u64, u64, u32),
+    /// The INTID of INTA, with INTB to INTD after it. macOS takes a
+    /// device's INTx as this plus its slot, where QEMU swizzles the slot
+    /// modulo 4: without MSIs, only slots 1 to 3 work.
+    pub intx: u32,
+    /// The GICv2m frame PCIe devices signal MSIs to (`virt` with
+    /// `msi=gicv2m`), as the template's GIC has one, `msi-frame-index` 2.
+    /// Without, the PCIe node loses `msi-frame-index` and its devices have
+    /// INTx alone.
+    pub msi: Option<(u64, u64)>,
+    /// Where the AES engines' registers are: two 16 KiB blocks of RAM the
+    /// firmware keeps, which a software engine in the guest drives (the
+    /// machine has no AES engine). Without, the `aes` node goes.
+    pub aes: Option<u64>,
+    /// The generic timer's frequency (`CNTFRQ_EL0`), which each CPU's
+    /// `timebase-frequency` then gives in place of the template's 24 MHz.
+    /// The kernel takes its clock from that property, so under an
+    /// accelerator whose host timer runs at another rate (KVM on a
+    /// Qualcomm host: 19.2 MHz) a guest would otherwise keep time wrongly.
+    pub timebase: Option<u64>,
 }
 
 /// What Ambrosia read from the guest's disks, besides the kernel.
@@ -144,6 +187,19 @@ pub enum Error {
     /// `/arm-io` already has a child named as a display's node: the
     /// display's index.
     DisplayNodeTaken(usize),
+    /// The tree has no node where a `DeviceTree` > `Add` node's parent would
+    /// be: the node's index.
+    NoTreeParent(usize),
+    /// The tree already has a node at a `DeviceTree` > `Add` node's path: the
+    /// node's index.
+    TreeNodeTaken(usize),
+    /// A `DeviceTree` > `Add` node has a `PciFunction` but the firmware found
+    /// no ranges for it: the node's index.
+    NoPciRanges(usize),
+    /// A range a `DeviceTree` > `Add` node's `PciFunction` found is not in
+    /// its parent's `ranges`, or the parent has no ranges of two-cell
+    /// addresses and sizes: the node's index.
+    PciRangeOutside(usize),
 }
 
 impl fmt::Display for Error {
@@ -167,6 +223,23 @@ impl fmt::Display for Error {
             Error::DisplayNodeTaken(i) => write!(
                 f,
                 "/arm-io already has a node with display {i}'s name in Graphics.DisplayNode"
+            ),
+            Error::NoTreeParent(i) => write!(
+                f,
+                "the device tree has no parent node for DeviceTree.Add[{i}].Path"
+            ),
+            Error::TreeNodeTaken(i) => write!(
+                f,
+                "the device tree already has a node at DeviceTree.Add[{i}].Path"
+            ),
+            Error::NoPciRanges(i) => write!(
+                f,
+                "DeviceTree.Add[{i}].PciFunction needs the function's BARs as the firmware \
+                 assigned them, which only Ambrosia on UEFI reads"
+            ),
+            Error::PciRangeOutside(i) => write!(
+                f,
+                "a BAR of DeviceTree.Add[{i}].PciFunction is outside its parent node's ranges"
             ),
         }
     }
@@ -509,6 +582,11 @@ pub fn populate(
     cpus.set_u32("max_cpus", cpus.children.len() as u32);
     cpus.children
         .retain(|c| c.get_u32("cpu-id").is_some_and(|id| id < m.cpus));
+    if let Some(hz) = m.io.as_ref().and_then(|l| l.timebase) {
+        for c in &mut cpus.children {
+            c.set_u64("timebase-frequency", hz);
+        }
+    }
 
     // A restore boot keeps avp-ctrr; an installed-system boot has no CTRR
     // device and removes it.
@@ -861,6 +939,9 @@ fn arm_io(io: &mut Node, m: &Machine, keep_ctrr: bool) -> Result<(), Error> {
     for (i, name) in display_nodes(m).iter().enumerate() {
         display_node(io, i, name)?;
     }
+    if let Some(l) = &m.io {
+        relocate(io, l)?;
+    }
     pcie_window(io, m.pcie_window)
 }
 
@@ -893,6 +974,81 @@ pub fn display_shortfall(m: &Machine) -> Option<(u32, usize)> {
 
 /// Adds the node a kernel display driver attaches to, for display `i` of the
 /// device a graphics driver module set up, named `name`. Its `device_type`,
+fn node<'a>(io: &'a mut Node, name: &'static str) -> Result<&'a mut Node, Error> {
+    io.child_mut(name).ok_or(Error::Missing(name))
+}
+
+/// `reg` for devices at these physical addresses, under arm-io.
+fn regs(r: &[(u64, u64)]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(r.len() * 16);
+    for &(base, size) in r {
+        v.extend(range((base - IO_BASE, size)));
+    }
+    v
+}
+
+/// Where arm-io starts on a relocated machine: its first device, `virt`'s
+/// GIC. It may not be 0: the kernel takes arm-io's base for the SoC's, and
+/// with none (`pe_arm_get_soc_base_phys() == 0`) it skips reading the clock
+/// frequencies, and later panics on a timebase of 0.
+const IO_BASE: u64 = 0x0800_0000;
+
+/// Moves arm-io's devices to where `l` has them. arm-io's one range then
+/// maps [`IO_BASE`] up to 1 GiB, and each `reg` is the address from there.
+fn relocate(io: &mut Node, l: &IoLayout) -> Result<(), Error> {
+    let io_end = l.aes.map_or(0x4000_0000, |a| (a + 0x8000).max(0x4000_0000));
+    let mut ranges = Vec::with_capacity(24);
+    for cell in [0u64, IO_BASE, io_end - IO_BASE] {
+        ranges.extend(cell.to_le_bytes());
+    }
+    io.set("ranges", &ranges);
+    // No pvpanic: an access to a missing device is an external abort under
+    // TCG.
+    for name in ["pvpanic", "avp-sealed-registers"] {
+        io.remove_child(name);
+    }
+    match l.aes {
+        Some(a) => {
+            if let Some(aes) = io.child_mut("aes") {
+                aes.set("reg", &regs(&[(a, 0x4000), (a + 0x4000, 0x4000)]));
+            }
+        }
+        None => {
+            io.remove_child("aes");
+        }
+    }
+    match l.msi {
+        Some(frame) => node(io, "gic")?.set("reg", &regs(&[l.gic_dist, l.gic_redist, frame])),
+        None => node(io, "gic")?.set("reg", &regs(&[l.gic_dist, l.gic_redist])),
+    }
+    node(io, "uart0")?.set("reg", &regs(&[l.uart]));
+    if let Some(rtc) = io.child_mut("pl031-rtc") {
+        rtc.set("reg", &regs(&[l.rtc]));
+    }
+    if let Some(gpio) = io.child_mut("pl061-buttons") {
+        gpio.set("reg", &regs(&[(l.gpio.0, l.gpio.1)]));
+        gpio.set_u32("interrupts", l.gpio.2);
+    }
+    let pcie = node(io, "pcie")?;
+    pcie.set("reg", &regs(&[(l.ecam.0, l.ecam.1)]));
+    let mut bus_range = Vec::with_capacity(8);
+    for cell in [0u32, l.ecam.2] {
+        bus_range.extend(cell.to_le_bytes());
+    }
+    pcie.set("bus-range", &bus_range);
+    pcie.set_u32("interrupt-base", l.intx);
+    match l.msi {
+        // The frame is the GIC's third region.
+        Some(_) => pcie.set_u32("msi-frame-index", 2),
+        None => {
+            pcie.remove("msi-frame-index");
+        }
+    }
+    Ok(())
+}
+
+/// Adds the node a kernel display driver attaches to, for the display a
+/// graphics driver module set up, named `name`. Its `device_type`,
 /// `display-subsystem`, is what macOS's IOMobileFramebuffer framework counts
 /// among arm-io's children when a process first asks for a display; the
 /// process then waits for as many framebuffer services as it counted. A
@@ -908,6 +1064,63 @@ fn display_node(io: &mut Node, i: usize, name: &str) -> Result<(), Error> {
     node.set_str("device_type", "display-subsystem");
     io.children.push(node);
     Ok(())
+}
+
+/// Adds `nodes`, the configuration's `DeviceTree` > `Add`, to the filled-in
+/// `tree`, in order, so a node may go under one listed before it. Each goes
+/// under the node its path names without its last name, which the tree must
+/// have, and takes that last name as its `name`, which no child of its parent
+/// may have already: a node is added whole, never merged into one the tree
+/// has. Its properties follow `name`, as the configuration gives them, and a
+/// node with a `PciFunction` then takes `reg`: each range the firmware found
+/// for it, at its address under the parent.
+pub fn add_nodes(tree: &mut Node, nodes: &[TreeNode]) -> Result<(), Error> {
+    for (i, n) in nodes.iter().enumerate() {
+        let (parent, name) = n.path.rsplit_once('/').ok_or(Error::NoTreeParent(i))?;
+        let parent = tree.find_mut(parent).ok_or(Error::NoTreeParent(i))?;
+        if parent.child(name).is_some() {
+            return Err(Error::TreeNodeTaken(i));
+        }
+        let mut node = Node::default();
+        node.set_str("name", name);
+        for (key, value) in &n.properties {
+            node.set(key, value);
+        }
+        if n.pci.is_some() {
+            let found = n.reg.as_deref().ok_or(Error::NoPciRanges(i))?;
+            let mut reg = Vec::with_capacity(found.len() * 16);
+            for &(pa, len) in found {
+                let at = child_address(parent, (pa, len)).ok_or(Error::PciRangeOutside(i))?;
+                reg.extend(range((at, len)));
+            }
+            node.set("reg", &reg);
+        }
+        parent.children.push(node);
+    }
+    Ok(())
+}
+
+/// The address under `parent` of the physical range `(pa, len)`, through
+/// `parent`'s `ranges`: each a child address, a parent address and a size,
+/// 64 bits each, as arm-io's are, for a node whose `#address-cells` and
+/// `#size-cells` are 2. `None` when no range holds it all.
+fn child_address(parent: &Node, (pa, len): (u64, u64)) -> Option<u64> {
+    if parent.get_u32("#address-cells") != Some(2) || parent.get_u32("#size-cells") != Some(2) {
+        return None;
+    }
+    let end = pa.checked_add(len)?;
+    let (entries, []) = parent.get("ranges")?.as_chunks::<24>() else {
+        return None;
+    };
+    entries.iter().find_map(|e| {
+        let cell = |k: usize| u64::from_le_bytes(e[k * 8..k * 8 + 8].try_into().unwrap());
+        let (child, base, size) = (cell(0), cell(1), cell(2));
+        if pa >= base && end <= base.checked_add(size)? {
+            child.checked_add(pa - base)
+        } else {
+            None
+        }
+    })
 }
 
 /// Gives the kernel the machine's PCIe MMIO window, `(base, size)`, in place
@@ -975,6 +1188,7 @@ mod tests {
             display: None,
             display_nodes: Vec::new(),
             avp_rtc: true,
+            io: None,
         }
     }
 
@@ -1229,6 +1443,174 @@ mod tests {
         assert_eq!(
             super::arm_io(&mut io, &pcie, false),
             Err(Error::DisplayNodeTaken(0))
+        );
+    }
+
+    /// `DeviceTree` > `Add` nodes go in after the fill, whole and in order: a
+    /// node the fill removed from the template can come back with only the
+    /// properties the configuration gives, a node may go under one added before
+    /// it, and a path the tree has, or whose parent it lacks, stops the boot.
+    #[test]
+    fn adds_the_configured_nodes() {
+        let mut template_gfx = Node::default();
+        template_gfx.set_str("name", "gfx");
+        template_gfx.set_str("compatible", "example,template");
+        template_gfx.set("reg", &range((0x2020_0000, 0x1_0000)));
+        let mut root = Node::default();
+        root.set_str("name", "device-tree");
+        let mut io = arm_io();
+        io.children.push(template_gfx);
+        super::arm_io(&mut io, &machine(), false).unwrap();
+        assert!(
+            io.child("gfx").is_none(),
+            "the fill removes the template's gfx"
+        );
+        root.children.push(io);
+
+        let node = |path: &str, props: &[(&str, &[u8])]| TreeNode {
+            path: path.into(),
+            properties: props.iter().map(|&(k, v)| (k.into(), v.to_vec())).collect(),
+            pci: None,
+            reg: None,
+        };
+        let nodes = [
+            node(
+                "/arm-io/gfx",
+                &[("compatible", b"example,gpu\0"), ("role", b"EXAMPLE\0")],
+            ),
+            node("/arm-io/gfx/port0", &[]),
+            node("/top", &[("data", &[1, 2])]),
+        ];
+        add_nodes(&mut root, &nodes).unwrap();
+        let gfx = root.find("/arm-io/gfx").unwrap();
+        let props: Vec<(&str, &[u8])> = gfx
+            .properties
+            .iter()
+            .map(|p| (p.name.as_str(), &p.value[..]))
+            .collect();
+        assert_eq!(
+            props,
+            [
+                ("name", &b"gfx\0"[..]),
+                ("compatible", b"example,gpu\0"),
+                ("role", b"EXAMPLE\0"),
+            ],
+            "only the configured properties, no reg"
+        );
+        assert!(gfx.properties.iter().all(|p| !p.flag));
+        assert_eq!(gfx.children.len(), 1);
+        assert_eq!(gfx.children[0].properties.len(), 1, "only its name");
+        assert_eq!(root.child("top").unwrap().get("data"), Some(&[1u8, 2][..]));
+        // The arm-io children: pcie, then the added gfx, last.
+        let io = root.child("arm-io").unwrap();
+        assert_eq!(io.children.last().map(Node::name), Some("gfx"));
+
+        // A node the tree has, whether the template's or one added before,
+        // and a parent the tree lacks.
+        for (nodes, want) in [
+            (vec![node("/arm-io/pcie", &[])], Error::TreeNodeTaken(0)),
+            (
+                vec![node("/arm-io/x", &[]), node("/arm-io/x", &[])],
+                Error::TreeNodeTaken(1),
+            ),
+            (vec![node("/arm-io/none/x", &[])], Error::NoTreeParent(0)),
+        ] {
+            let mut tree = root.clone();
+            assert_eq!(add_nodes(&mut tree, &nodes), Err(want));
+        }
+        assert_eq!(
+            Error::NoTreeParent(2).to_string(),
+            "the device tree has no parent node for DeviceTree.Add[2].Path"
+        );
+        assert_eq!(
+            Error::TreeNodeTaken(0).to_string(),
+            "the device tree already has a node at DeviceTree.Add[0].Path"
+        );
+    }
+
+    fn bytes64(cells: &[u64]) -> Vec<u8> {
+        cells.iter().flat_map(|c| c.to_le_bytes()).collect()
+    }
+
+    /// A node with a `PciFunction` takes `reg` from the ranges the firmware
+    /// found, at their addresses under arm-io: on a relocated machine arm-io
+    /// starts at `IO_BASE`, so a BAR at 0x10510000 is 0x08510000 there. Its
+    /// configured properties come first. Without ranges, or with a range
+    /// arm-io's `ranges` don't hold, the boot stops.
+    #[test]
+    fn gives_a_pci_functions_reg() {
+        let mut root = Node::default();
+        root.set_str("name", "device-tree");
+        // arm-io as `relocate` leaves it: one range, from IO_BASE to 1 GiB.
+        let mut io = Node::default();
+        io.set_str("name", "arm-io");
+        io.set_u32("#address-cells", 2);
+        io.set_u32("#size-cells", 2);
+        io.set("ranges", &bytes64(&[0, IO_BASE, 0x4000_0000 - IO_BASE]));
+        root.children.push(io);
+
+        let pci = |reg: Option<Vec<(u64, u64)>>| TreeNode {
+            path: "/arm-io/dev".into(),
+            properties: vec![("compatible".into(), b"example,dev\0".to_vec())],
+            pci: Some(crate::config::PciFunction {
+                bus: 0,
+                device: 2,
+                function: 0,
+                bars: vec![
+                    crate::config::PciRange {
+                        bar: 0,
+                        offset: 0,
+                        size: 0x4000,
+                    },
+                    crate::config::PciRange {
+                        bar: 0,
+                        offset: 0x230,
+                        size: 0x1038,
+                    },
+                ],
+            }),
+            reg,
+        };
+        let mut tree = root.clone();
+        add_nodes(
+            &mut tree,
+            &[pci(Some(vec![
+                (0x1051_0000, 0x4000),
+                (0x1051_0230, 0x1038),
+            ]))],
+        )
+        .unwrap();
+        let dev = tree.find("/arm-io/dev").unwrap();
+        let names: Vec<&str> = dev.properties.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["name", "compatible", "reg"]);
+        assert_eq!(
+            dev.get("reg").unwrap(),
+            [range((0x0851_0000, 0x4000)), range((0x0851_0230, 0x1038))].concat()
+        );
+
+        let mut bare = root.clone();
+        bare.child_mut("arm-io").unwrap().remove("#size-cells");
+        assert_eq!(
+            add_nodes(&mut bare, &[pci(Some(vec![(0x1051_0000, 0x4000)]))]),
+            Err(Error::PciRangeOutside(0)),
+            "a parent whose cells are not two each"
+        );
+        for (reg, want) in [
+            (None, Error::NoPciRanges(0)),
+            // Below arm-io's start, and past the end of its last range.
+            (Some(vec![(0x0700_0000, 0x4000)]), Error::PciRangeOutside(0)),
+            (
+                Some(vec![(0x3fff_c000, 0x10_0000)]),
+                Error::PciRangeOutside(0),
+            ),
+        ] {
+            let mut tree = root.clone();
+            assert_eq!(add_nodes(&mut tree, &[pci(reg)]), Err(want));
+        }
+        assert_eq!(
+            Error::NoPciRanges(0).to_string(),
+            "DeviceTree.Add[0].PciFunction needs the function's BARs as the firmware assigned \
+             them, which only Ambrosia on UEFI reads"
         );
     }
 

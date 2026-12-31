@@ -550,6 +550,58 @@ fn configuration_errors() {
         "config.plist: Graphics.DisplayNode names d0 twice",
     );
     refused(
+        "tree-path",
+        b"<dict><key>DeviceTree</key><dict><key>Add</key><array><dict><key>Path</key>\
+              <string>arm-io/x</string></dict></array></dict></dict>",
+        |e| matches!(e, Error::TreePath(k) if k == "DeviceTree.Add[0].Path"),
+        "config.plist: DeviceTree.Add[0].Path must be a node's path",
+    );
+    refused(
+        "tree-property",
+        b"<dict><key>DeviceTree</key><dict><key>Add</key><array><dict><key>Path</key>\
+              <string>/arm-io/x</string><key>Properties</key><dict><key>name</key>\
+              <string>y</string></dict></dict></array></dict></dict>",
+        |e| matches!(e, Error::TreeProperty(k) if k == "DeviceTree.Add[0].Properties.name"),
+        "config.plist: DeviceTree.Add[0].Properties.name must be a property the firmware adds",
+    );
+    refused(
+        "tree-properties-type",
+        b"<dict><key>DeviceTree</key><dict><key>Add</key><array><dict><key>Path</key>\
+              <string>/arm-io/x</string><key>Properties</key><array/></dict></array>\
+              </dict></dict>",
+        |e| matches!(e, Error::Key { key, .. } if key == "DeviceTree.Add[0].Properties"),
+        "config.plist: DeviceTree.Add[0].Properties is not a dictionary",
+    );
+    refused(
+        "tree-pci-device",
+        b"<dict><key>DeviceTree</key><dict><key>Add</key><array><dict><key>Path</key>\
+              <string>/arm-io/x</string><key>PciFunction</key><dict><key>Device</key>\
+              <integer>32</integer><key>Bars</key><array><dict><key>Bar</key><integer>0\
+              </integer><key>Size</key><integer>4</integer></dict></array></dict></dict>\
+              </array></dict></dict>",
+        |e| matches!(e, Error::TreePci(k) if k == "DeviceTree.Add[0].PciFunction.Device"),
+        "config.plist: DeviceTree.Add[0].PciFunction.Device is out of range",
+    );
+    refused(
+        "tree-pci-size",
+        b"<dict><key>DeviceTree</key><dict><key>Add</key><array><dict><key>Path</key>\
+              <string>/arm-io/x</string><key>PciFunction</key><dict><key>Device</key>\
+              <integer>2</integer><key>Bars</key><array><dict><key>Bar</key><integer>0\
+              </integer></dict></array></dict></dict></array></dict></dict>",
+        |e| matches!(e, Error::Key { key, .. } if key == "DeviceTree.Add[0].PciFunction.Bars[0].Size"),
+        "config.plist: DeviceTree.Add[0].PciFunction.Bars[0].Size is missing or not an integer",
+    );
+    refused(
+        "tree-pci-reg-twice",
+        b"<dict><key>DeviceTree</key><dict><key>Add</key><array><dict><key>Path</key>\
+              <string>/arm-io/x</string><key>Properties</key><dict><key>reg</key><data>AA==\
+              </data></dict><key>PciFunction</key><dict><key>Device</key><integer>2</integer>\
+              <key>Bars</key><array><dict><key>Bar</key><integer>0</integer><key>Size</key>\
+              <integer>4</integer></dict></array></dict></dict></array></dict></dict>",
+        |e| matches!(e, Error::TreeRegTwice(k) if k == "DeviceTree.Add[0]"),
+        "config.plist: DeviceTree.Add[0] gives reg both in Properties and through PciFunction",
+    );
+    refused(
         "no-kext",
         b"<dict><key>Kernel</key><dict><key>Add</key><array><dict><key>BundlePath</key>\
               <string>Kexts/A.kext</string></dict><dict><key>BundlePath</key>\

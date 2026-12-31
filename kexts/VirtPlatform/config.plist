@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>BootArgs</key>
+	<string>serial=3 -v debug=0x8 keepsyms=1</string>
+	<key>Kernel</key>
+	<dict>
+		<key>Add</key>
+		<array>
+			<dict>
+				<key>BundlePath</key>
+				<string>Kexts/VirtPlatform.kext</string>
+				<key>Comment</key>
+				<string>What virt lacks for macOS: a software AES engine, CPUs started on the boot CPU's PAC keys, the aux disk as util storage</string>
+				<key>Early</key>
+				<true/>
+			</dict>
+		</array>
+		<key>Patch</key>
+		<array>
+			<dict>
+				<key>Comment</key>
+				<string>AppleVirtIOStorageDevice::probe takes a modern virtio-blk (1af4:1042) as Apple's (106b:1a00)</string>
+				<key>Expect</key>
+				<integer>1</integer>
+				<key>Find</key>
+				<data>
+				aQ2CUh8DCWsJQINS
+				</data>
+				<key>Identifier</key>
+				<string>com.apple.iokit.AppleVirtIOStorage</string>
+				<key>Replace</key>
+				<data>
+				iV6DUh8DCWtJCIJS
+				</data>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>and reads its role from max_discard_sectors (config +0x24), which stock QEMU sets, not +0x3c</string>
+				<key>Expect</key>
+				<integer>1</integer>
+				<key>Find</key>
+				<data>
+				okICkeADFqqBB4BS
+				</data>
+				<key>Identifier</key>
+				<string>com.apple.iokit.AppleVirtIOStorage</string>
+				<key>Replace</key>
+				<data>
+				okICkeADFqqBBIBS
+				</data>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>XNU's GICv3 redistributor setup writes GICR_IGROUPR0 with a pre-indexed store, which an accelerator gets without a syndrome (ISV=0; HVF stops, KVM aborts): store at +0x80 and +0x100 without the writeback</string>
+				<key>Expect</key>
+				<integer>1</integer>
+				<key>Find</key>
+				<data>
+				CcCvEgkNCLgJAKFSCYEAuQ==
+				</data>
+				<key>Identifier</key>
+				<string>com.apple.kernel</string>
+				<key>Replace</key>
+				<data>
+				CcCvEgmBALkJAKFSCQEBuQ==
+				</data>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>AppleVirtualPlatformPCIEMSIController takes the GIC's MSI frame only with bit 31 of its TYPER set, which Virtualization.framework's frame sets and a GICv2m's (virt with msi=gicv2m) doesn't; the frame is a GICv2m's otherwise (TYPER at +0x8, SETSPI at +0x40)</string>
+				<key>Expect</key>
+				<integer>1</integer>
+				<key>Find</key>
+				<data>
+				CAhAuWgE+Db2AxWq
+				</data>
+				<key>Identifier</key>
+				<string>com.apple.driver.AppleVirtualPlatform</string>
+				<key>Replace</key>
+				<data>
+				CAhAuR8gA9X2AxWq
+				</data>
+			</dict>
+		</array>
+		<key>Redirect</key>
+		<array>
+			<dict>
+				<key>Identifier</key>
+				<string>com.apple.driver.AppleS8000AES</string>
+				<key>Symbol</key>
+				<string>__ZN24AppleS8000AESAccelerator13_push_commandEPvj</string>
+				<key>To</key>
+				<string>_softaes_push</string>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>Every PSCI call of AppleVirtualPlatform (hvc #0; ret), for CPU_ON to start CPUs on the boot CPU's keys</string>
+				<key>Identifier</key>
+				<string>com.apple.driver.AppleVirtualPlatform</string>
+				<key>Symbol</key>
+				<string>_smc_call</string>
+				<key>To</key>
+				<string>_cpu_on_keys_call</string>
+			</dict>
+		</array>
+	</dict>
+</dict>
+</plist>

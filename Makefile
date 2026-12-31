@@ -53,6 +53,17 @@ image: ## Build the firmware image, target/ambrosia.bin.
 	$(OBJCOPY) -O binary $(ELF) target/ambrosia.bin
 	@ls -l target/ambrosia.bin
 
+virt: ## Build the image for QEMU's stock virt machine, target/ambrosia-virt.bin.
+	cd crates/firmware && RUSTFLAGS="-C link-arg=-Tcrates/firmware/link-virt.ld" \
+		cargo build $(CARGO_FLAGS) --release --features virt --target-dir ../../target/virt
+	$(OBJCOPY) -O binary target/virt/$(TARGET)/release/ambrosia target/ambrosia-virt.bin
+	@ls -l target/ambrosia-virt.bin
+
+uefi: ## Build the UEFI application for stock AAVMF on QEMU's virt machine, target/ambrosia.efi.
+	cd crates/uefi && cargo build $(CARGO_FLAGS) --release
+	cp target/aarch64-unknown-uefi/release/ambrosia.efi target/ambrosia.efi
+	@ls -l target/ambrosia.efi
+
 test: bochs-display ## Run the host tests, the example module's load among them.
 	AMBROSIA_TEST_DRIVER=$(CURDIR)/target/bochs-display.elf \
 		cargo test $(CARGO_FLAGS) -p ambrosia -p ambrosia-bundle

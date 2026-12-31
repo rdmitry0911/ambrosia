@@ -8,13 +8,17 @@ extern crate alloc;
 
 #[macro_use]
 mod uart;
+#[cfg(not(feature = "virt"))]
 mod bdif;
 mod driver;
 mod heap;
 mod keys;
+mod machine;
 mod mmio;
 mod mmu;
 mod screen;
+#[cfg(feature = "virt")]
+mod virtio;
 
 use ambrosia::boot::{self, Memory};
 use ambrosia::bundle::{self, Bundle};
@@ -52,29 +56,31 @@ const RAMDISK_AT: u64 = mmu::RAM_BASE + (2 << 30);
 #[global_allocator]
 static HEAP: heap::Bump = heap::Bump::new();
 
-/// vmapple's PCIe ECAM, buses 0 to 255: base and size.
-const ECAM: (u64, u64) = (0x4000_0000, 0x1000_0000);
-
-/// vmapple's PCIe MMIO window: base and size. The kernel places every BAR
-/// below 4 GiB, aligned to its size, so the window runs from the end of ECAM
-/// up to RAM, which starts at 4 GiB.
-const PCIE_WINDOW: (u64, u64) = (0x5000_0000, mmu::RAM_BASE - 0x5000_0000);
+use machine::{ECAM, PCIE_WINDOW};
 
 /// Whether the machine has avp-rtc, the clock macOS keeps its offset to
 /// calendar time with, at 0x30240000: its ID register, at +0x40, reads
 /// 0xf001, the value on which iBoot keeps it in the device tree. A machine
 /// without it reads 0 there, and the guest keeps the PL031
 /// (docs/machine.md, "avp-rtc").
+#[cfg(not(feature = "virt"))]
 fn avp_rtc() -> bool {
     // SAFETY: device memory in the identity map; the read has no effect.
     unsafe { mmio::read32(0x3024_0040) == 0xf001 }
+}
+
+/// `virt` has no avp-rtc, and under TCG reading where it would be is an
+/// external abort: the guest keeps the PL031.
+#[cfg(feature = "virt")]
+fn avp_rtc() -> bool {
+    false
 }
 
 /// The machine's config block (QEMU's `hw/vmapple/cfg.c`).
 mod cfg {
     use alloc::string::String;
 
-    const BASE: usize = 0x0040_0000;
+    const BASE: usize = crate::machine::CFG;
 
     fn read<T: Copy>(off: usize) -> T {
         // SAFETY: the config block is 64 KiB of RAM the machine fills.
@@ -155,8 +161,9 @@ fn timer() -> u64 {
 #[unsafe(no_mangle)]
 extern "C" fn main() -> ! {
     log!("Ambrosia {}", env!("CARGO_PKG_VERSION"));
-    let ram_base = mmu::RAM_BASE;
-    let ram_end = ram_base + cfg::ram_size();
+    let ram_end = mmu::RAM_BASE + cfg::ram_size();
+    // What the boot lays out starts above the RAM the firmware keeps.
+    let ram_base = mmu::RAM_BASE + machine::FIRMWARE_RAM;
     log!(
         "{} CPUs, RAM {:#x}-{:#x}, ECID {:#x}",
         cfg::nr_cpus(),
@@ -165,13 +172,17 @@ extern "C" fn main() -> ! {
         cfg::ecid()
     );
     mmu::enable(ram_end);
+    let cntfrq: u64;
+    // SAFETY: reads the generic timer's frequency register.
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) cntfrq) };
+    log!("timer {} Hz", cntfrq);
 
     // The heap is a GiB from RAM's second GiB on: the kernel's static memory
     // fits below it, and the carveouts at the top of RAM above it. A guest
     // with less than the firmware needs would wrap `ram_end - 64 MiB`, so it
     // saturates; `HEAP.init` then gets an empty range and every allocation
     // fails, which halts the boot rather than corrupting memory.
-    let heap_start = ram_base + (1 << 30);
+    let heap_start = mmu::RAM_BASE + (1 << 30);
     let heap_end = (heap_start + (1 << 30)).min(ram_end.saturating_sub(64 << 20));
     // SAFETY: called once, here, before the first allocation.
     unsafe { HEAP.init(heap_start as usize, heap_end as usize) };
@@ -258,13 +269,20 @@ extern "C" fn main() -> ! {
         display: framebuffer,
         display_nodes: config.display_nodes.clone(),
         avp_rtc: avp_rtc(),
+        io: machine::io(),
     };
 
-    let found = match files::read_all(
-        &mut bdif::Disk(bdif::Drive::Root),
-        &mut bdif::Disk(bdif::Drive::Aux),
-        &mut |a| log!("{a}"),
-    ) {
+    #[cfg(not(feature = "virt"))]
+    let (mut root, mut aux) = (bdif::Disk(bdif::Drive::Root), bdif::Disk(bdif::Drive::Aux));
+    #[cfg(feature = "virt")]
+    let (mut root, mut aux) = match (virtio::Disk::find("root", 0), virtio::Disk::find("aux", 1)) {
+        (Ok(r), Ok(a)) => (r, a),
+        (Err(e), _) | (_, Err(e)) => {
+            log!("can't open the disks: {e}");
+            halt()
+        }
+    };
+    let found = match files::read_all(&mut root, &mut aux, &mut |a| log!("{a}")) {
         Ok(f) => f,
         Err(e) => {
             log!("can't read the boot objects: {e}");
@@ -301,6 +319,7 @@ extern "C" fn main() -> ! {
     for (start, len) in handoff.written {
         mmu::clean(start, len);
     }
+    machine::aes_regs();
     let (start, high) = HEAP.used();
     mmu::clean(start as u64, (high - start) as u64);
     log!("entering the kernel at {:#x}", handoff.entry);
@@ -351,12 +370,13 @@ fn restore_boot(
         display: None,
         display_nodes: alloc::vec::Vec::new(),
         avp_rtc: avp_rtc(),
+        io: machine::io(),
     };
     // The guest's NVRAM, from the aux disk, which the restore device tree
     // locates. The restore kernel needs it, and it is the one disk a restore
     // boot reads.
     let nvram = match files::read_nvram_region(
-        &mut bdif::Disk(bdif::Drive::Aux),
+        &mut aux_disk(),
         bundle.file(restore::DEVICE_TREE).unwrap_or_default(),
     ) {
         Ok(n) => n,
@@ -394,6 +414,26 @@ fn restore_boot(
     log!("entering the restore kernel at {:#x}", handoff.entry);
     // SAFETY: the kernel is placed and its memory clean; this never returns.
     unsafe { enter_kernel(handoff.entry, handoff.boot_args) }
+}
+
+/// The aux disk, which keeps the NVRAM: the machine's firmware disk interface
+/// on vmapple, the virtio-blk device with serial `aux` on `virt`.
+#[cfg(not(feature = "virt"))]
+fn aux_disk() -> bdif::Disk {
+    bdif::Disk(bdif::Drive::Aux)
+}
+
+/// The aux disk, which keeps the NVRAM: the virtio-blk device with serial
+/// `aux` on `virt`.
+#[cfg(feature = "virt")]
+fn aux_disk() -> virtio::Disk {
+    match virtio::Disk::find("aux", 1) {
+        Ok(d) => d,
+        Err(e) => {
+            log!("can't open the aux disk: {e}");
+            halt()
+        }
+    }
 }
 
 fn halt() -> ! {

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ambrosia", "crates/ambrosia-bundle", "crates/firmware"]
+members = ["crates/ambrosia", "crates/ambrosia-bundle", "crates/firmware", "crates/uefi"]
 # The crates a bare `cargo build` or `cargo test` here builds for the host.
 # The firmware builds only for its bare-metal target, from its own directory
 # (`make image`).

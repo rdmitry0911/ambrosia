@@ -1,0 +1,25 @@
+[package]
+name = "ambrosia-uefi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Ambrosia as a UEFI application, for QEMU's stock virt machine on stock AAVMF"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ambrosia"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+ambrosia = { path = "../ambrosia" }
+
+[features]
+# The shared firmware modules' `virt` build.
+default = ["virt"]
+virt = []
+
+[lints]
+workspace = true

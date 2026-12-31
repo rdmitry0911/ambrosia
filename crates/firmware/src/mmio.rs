@@ -48,6 +48,7 @@ pub unsafe fn write32(at: usize, v: u32) {
 ///
 /// `at` must be aligned to 8 and be a register of device memory in the
 /// identity map that may be written with `v`.
+#[cfg_attr(feature = "virt", allow(dead_code))]
 pub unsafe fn write64(at: usize, v: u64) {
     // SAFETY: as for read32.
     unsafe {

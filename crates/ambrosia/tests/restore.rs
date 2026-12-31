@@ -50,6 +50,7 @@ fn machine() -> Machine {
         display: None,
         display_nodes: Vec::new(),
         avp_rtc: true,
+        io: None,
     }
 }
 

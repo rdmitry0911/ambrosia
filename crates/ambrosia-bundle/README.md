@@ -107,6 +107,8 @@ checks these only at boot:
 - `Graphics` > `DisplayNode`, which must not name a node the guest's
   device tree already has under `/arm-io`, and how many of its names get
   nodes, which is how many displays the graphics device drives;
+- `DeviceTree` > `Add`, each of whose paths must name a parent the guest's
+  device tree has and a node it doesn't;
 - that the Auxiliary kernel collection and the guest's trust caches fit in
   RAM below the kernel collection;
 - that the collection's load commands, with a fileset entry for each kext,
